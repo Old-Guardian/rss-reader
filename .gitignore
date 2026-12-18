@@ -34,6 +34,7 @@ yarn-error.log*
 .env
 .env.local
 .env.*.local
+*.code-workspace
 
 # keep the example
 !.env.example
