@@ -885,6 +885,13 @@ export const ArticlePanel = memo(function ArticlePanel({
     return sanitizeArticleHtml(html);
   }, [rawContent, article?.feed?.siteUrl, article?.feed?.url]);
 
+  // Keep a stable object reference so unrelated re-renders don't trigger React
+  // to rewrite innerHTML, which wipes inline <mark> highlights and <img> listeners.
+  const bodyHtml = useMemo(
+    () => (displayContent ? { __html: displayContent } : null),
+    [displayContent]
+  );
+
   // ~220 words/minute over the text we actually show.
   const readMinutes = useMemo(() => {
     const text = (displayContent || article?.summary || "").replace(/<[^>]+>/g, " ");
@@ -1329,9 +1336,9 @@ export const ArticlePanel = memo(function ArticlePanel({
                   <Skeleton className="h-4 w-3/4" />
                   <Skeleton className="h-4 w-5/6" />
                 </div>
-              ) : displayContent ? (
+              ) : bodyHtml ? (
                 <div
-                  dangerouslySetInnerHTML={{ __html: displayContent }}
+                  dangerouslySetInnerHTML={bodyHtml}
                   className="
                     [&_img]:rounded-xl [&_img]:my-5 [&_img]:max-w-full [&_img]:cursor-zoom-in [&_img]:hover:shadow-lg [&_img]:transition-shadow
                     [&_a]:text-primary [&_a]:underline [&_a]:underline-offset-2
