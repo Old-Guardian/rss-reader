@@ -1,0 +1,65 @@
+# AGENTS.md
+
+This file provides guidance to any AI agents when working with code in this repository.
+
+## Project
+
+Feed2040 is a self-hosted, multi-user RSS reader (Next.js 16 App Router, React 19, TypeScript) with AI summaries/briefings over any OpenAI-compatible API, Telegram delivery, web push and a Fever API for third-party reader apps. Stack: PostgreSQL 16 + Prisma 7 (with the `pg` driver adapter), Redis 7, Auth.js v5 (credentials + JWT), shadcn/ui on Base UI, Tailwind 4.
+
+## Commands
+
+npm is the package manager (`package-lock.json`; the Dockerfile runs `npm ci`).
+
+```bash
+npm run dev                                   # dev server on :3000
+npm run build                                 # production build (output: standalone)
+npm run lint                                  # ESLint (flat config, eslint-config-next)
+npx tsc --noEmit                              # type-check
+npx prisma generate                           # regenerate client after editing prisma/schema.prisma
+node --env-file=.env scripts/migrate.js       # apply migrations to DATABASE_URL
+docker compose up -d                          # full stack (db, redis, app)
+docker compose exec app node scripts/reset-password.js <user> <pass>
+```
+
+There is no test suite. Verify changes with lint, `tsc --noEmit` and by running the app.
+
+For local development without Docker, run Postgres and Redis yourself. A local `docker-compose.override.yml` (gitignored) exposes them on 127.0.0.1:5432/6379. `.env` needs `DATABASE_URL`, `REDIS_URL`, `NEXTAUTH_SECRET` and `CRON_SECRET` (≥16 chars, not a known weak value, or cron auth refuses it).
+
+## Architecture
+
+### Processes
+In the container, `docker-entrypoint.sh` waits for the DB, runs `scripts/migrate.js`, then starts two plain-Node background workers next to `server.js`:
+- `scripts/cron-refresh.js` hits the app's own HTTP endpoints with `Authorization: Bearer $CRON_SECRET`: `/api/cron/refresh` on the feed interval (read from `/api/settings/refresh`), `/api/cron/cleanup` daily, and `/api/cron/digest` (Telegram) plus `/api/cron/web-digest` every minute. The per-user schedule decision ("is a slot due?") lives in the route via `src/lib/schedule.ts`, not in the worker.
+- `scripts/telegram-poll.js` long-polls Telegram for every user's bot token (fetched from `/api/internal/telegram-token`) and forwards each update to `/api/telegram/webhook` with an `x-webhook-secret` header. No public URL is needed.
+
+All scheduled and background work therefore goes through API routes guarded by `verifyCronAuth` (`src/lib/cron-auth.ts`). `npm run dev` does **not** start these workers. To exercise them locally, run the scripts by hand or call the routes with the bearer token.
+
+### Migrations
+`scripts/migrate.js` is a custom runner. It applies `prisma/migrations/*/migration.sql` in name order with `pg` and records each in `_prisma_migrations`. It does not use the Prisma CLI or compare checksums. Migrations are hand-written SQL in a new timestamped folder (`YYYYMMDDHHMMSS_name/migration.sql`). Keep them idempotent (`IF EXISTS` / `IF NOT EXISTS`) and keep `schema.prisma` in sync by hand. Never edit a migration that has already shipped.
+
+### Request pipeline and auth
+- `src/proxy.ts` (Next 16's replacement for middleware) redirects requests without a session cookie to `/login` and enforces an Origin/Referer CSRF check on non-GET requests. Routes that authenticate in another way (cron, internal, Telegram webhook, Fever, setup, health) are listed in `PUBLIC_PATHS` / `CSRF_EXEMPT_PREFIXES`. A new route of that kind must be added there.
+- API route handlers call `auth()` from `src/lib/auth.ts` themselves and scope every query to `session.user.id` (for example `feed: { userId }`). Admin-only routes use `requireAdmin()` from `src/lib/admin.ts`. Responses follow `{ data: ... }` or `{ error: string }` with a status code.
+
+### Data model notes
+- All data is per user: feeds, categories, tags, AI settings and the Telegram bot belong to a user. Read state is a `ReadArticle` row per user/article.
+- Saved links ("read it later") are articles in a per-user **system feed** (`Feed.isSystem`). `buildArticleWhere` in `src/lib/article-scope.ts` is the single source of truth for which articles a view contains. The article list, its counters and "mark all read" all use it, so change view or filter logic there.
+- User secrets (AI keys, Telegram tokens) and app settings are AES-256-GCM encrypted in `src/lib/settings.ts`. The key is derived from `NEXTAUTH_SECRET` + `ENCRYPTION_SALT`, so changing either makes stored secrets unreadable.
+- `prisma` from `src/lib/prisma.ts` is a lazy Proxy singleton. Import it, don't construct a `PrismaClient`.
+
+### Caching and rate limiting
+`src/lib/redis.ts` provides `cacheGet` / `cacheSet` / `cacheDel(pattern)`. These calls become no-ops if `REDIS_URL` is unset or Redis errors. The sidebar counts are cached under `sidebar:*`, so any mutation that changes read state, feeds, categories or tags must call `cacheDel("sidebar:*")`. `src/lib/rate-limit.ts` is Redis-backed.
+
+### Feeds, AI and delivery
+- `src/lib/rss/`: `refresh.ts` fetches and stores feeds, `parser.ts` / `scraper.ts` parse feeds and fetch full text, `alerts.ts` runs alert rules and saved-search alerts after both cron and manual refreshes, `opml.ts` handles import and export.
+- **Outbound fetches of user-supplied URLs must go through `safeFetchText` in `src/lib/utils/safe-fetch.ts`.** It guards against SSRF with DNS checks, re-validates every redirect and pins the IP. It is server-only.
+- `src/lib/ai/provider.ts` wraps the OpenAI SDK against each user's configured base URL, key and models (`getAIConfig(userId)`). `summarizer.ts` and `digest-service.ts` build on it. The Telegram bot (Telegraf) and its digest formatting are in `src/lib/telegram/`.
+- Time-of-day features (briefing slots, "Today") are timezone-aware through `src/lib/timezone.ts`.
+
+### Docker build
+The runner image copies only `.next/standalone` plus an explicit list of `node_modules` packages that the plain-Node scripts need at runtime (pg, Prisma, ioredis, bcryptjs and their dependencies). If you add a runtime dependency to a file in `scripts/`, add it to the `COPY` list in the `Dockerfile`. Packages that must stay external to the Next bundle go in `serverExternalPackages` in `next.config.ts`.
+
+## Conventions
+
+- Commit messages use a `type: Sentence-case summary` style (`feat:`, `fix:`, `ui:`, `docs:`, `chore:`, `build:`).
+- UI components come from shadcn/ui in `src/components/ui` (Base UI primitives, `components.json`). Import with the `@/` alias for `src/`.
