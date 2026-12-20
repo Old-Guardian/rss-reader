@@ -2,6 +2,7 @@ import Parser from "rss-parser";
 import { validateFeedUrl } from "@/lib/utils/url-validator";
 import { safeFetchText } from "@/lib/utils/safe-fetch";
 import { cleanTrackingParams } from "@/lib/utils/url-cleaner";
+import { truncateHtml } from "@/lib/utils/html";
 
 const parser = new Parser({
   timeout: 20000,
@@ -59,7 +60,7 @@ function extractImage(item: Record<string, unknown>): string | null {
   return null;
 }
 
-const MAX_CONTENT_LENGTH = 100_000;
+const MAX_CONTENT_LENGTH = 1_000_000;
 
 function str(value: unknown): string | undefined {
   if (typeof value === "string") return value;
@@ -124,7 +125,7 @@ export async function parseFeed(url: string): Promise<ParsedFeed> {
       const raw = item as unknown as Record<string, unknown>;
       let content = str(raw["content:encoded"]) || str(item.content) || null;
       if (content && content.length > MAX_CONTENT_LENGTH) {
-        content = content.slice(0, MAX_CONTENT_LENGTH);
+        content = truncateHtml(content, MAX_CONTENT_LENGTH);
       }
       const enc = raw.enclosure as Record<string, string> | undefined;
       const encUrl = enc?.url || null;

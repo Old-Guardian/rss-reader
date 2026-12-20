@@ -1,6 +1,7 @@
 import * as cheerio from "cheerio";
 import { validateFeedUrl } from "@/lib/utils/url-validator";
 import { safeFetchText } from "@/lib/utils/safe-fetch";
+import { truncateHtml } from "@/lib/utils/html";
 
 const CONTENT_SELECTORS = [
   "article",
@@ -48,11 +49,12 @@ const REMOVE_SELECTORS = [
   ".breadcrumb", ".breadcrumbs", ".pagination",
   ".author-bio", ".author-box",
   ".wp-block-latest-posts", ".wp-block-categories",
+  ".katex-html",
   '[role="navigation"]', '[role="complementary"]',
 ];
 
 const MAX_BODY_SIZE = 2_000_000;
-const MAX_CONTENT_SIZE = 200_000;
+const MAX_CONTENT_SIZE = 1_000_000;
 const FETCH_TIMEOUT = 15_000;
 const MIN_CONTENT_TEXT_LENGTH = 100;
 
@@ -68,7 +70,7 @@ function cleanHtml($: cheerio.CheerioAPI, el: cheerio.Cheerio<any>): string | nu
   const text = clone.text().replace(/\s+/g, " ").trim();
   if (text.length < MIN_CONTENT_TEXT_LENGTH) return null;
 
-  return html.length > MAX_CONTENT_SIZE ? html.slice(0, MAX_CONTENT_SIZE) : html;
+  return truncateHtml(html, MAX_CONTENT_SIZE);
 }
 
 function findBestContentBlock($: cheerio.CheerioAPI): string | null {
