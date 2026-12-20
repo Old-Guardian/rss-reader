@@ -42,6 +42,7 @@ import type { ArticleWithFeed, ArticleTag } from "@/types";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { isSafeUrl } from "@/lib/utils/url-validator";
+import { sanitizeArticleHtml } from "@/lib/article-html";
 import { toast } from "sonner";
 
 const TRANSLATE_LANGUAGES = [
@@ -881,19 +882,7 @@ export const ArticlePanel = memo(function ArticlePanel({
       });
     }
 
-    return DOMPurify.sanitize(html, {
-      ALLOWED_TAGS: [
-        "p", "br", "b", "i", "em", "strong", "a", "ul", "ol", "li",
-        "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "code",
-        "img", "figure", "figcaption", "div", "span",
-        "table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption",
-        "hr", "sub", "sup", "mark", "del", "ins", "abbr", "details", "summary",
-        "audio", "video", "source",
-      ],
-      ALLOWED_ATTR: ["href", "src", "srcset", "alt", "title", "class", "target", "rel", "colspan", "rowspan", "controls", "preload", "type", "width", "height", "loading"],
-      ADD_ATTR: ["target"],
-      ALLOW_DATA_ATTR: false,
-    });
+    return sanitizeArticleHtml(html);
   }, [rawContent, article?.feed?.siteUrl, article?.feed?.url]);
 
   // ~220 words/minute over the text we actually show.
