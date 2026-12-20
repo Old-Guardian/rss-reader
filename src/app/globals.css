@@ -270,6 +270,76 @@ select optgroup {
   font-style: italic;
 }
 
+/* Obsidian-style callouts (always expanded; SVG icons stripped by sanitizer) */
+.article-content .callout {
+  --callout-color: #2563eb;
+  border-left: 3px solid var(--callout-color);
+  background: color-mix(in srgb, var(--callout-color) 10%, transparent);
+  border-radius: 0 0.375rem 0.375rem 0;
+  padding: 0.75em 1em;
+  margin: 1em 0;
+}
+.dark .article-content .callout {
+  --callout-color: #60a5fa;
+}
+.article-content .callout[data-callout="abstract" i],
+.article-content .callout[data-callout="summary" i],
+.article-content .callout[data-callout="tldr" i],
+.article-content .callout[data-callout="tip" i],
+.article-content .callout[data-callout="hint" i],
+.article-content .callout[data-callout="important" i] {
+  --callout-color: var(--signal);
+}
+.article-content .callout[data-callout="success" i],
+.article-content .callout[data-callout="check" i],
+.article-content .callout[data-callout="done" i] {
+  --callout-color: var(--chart-5);
+}
+.article-content .callout[data-callout="question" i],
+.article-content .callout[data-callout="help" i],
+.article-content .callout[data-callout="faq" i],
+.article-content .callout[data-callout="warning" i],
+.article-content .callout[data-callout="caution" i],
+.article-content .callout[data-callout="attention" i] {
+  --callout-color: var(--chart-4);
+}
+.article-content .callout[data-callout="failure" i],
+.article-content .callout[data-callout="fail" i],
+.article-content .callout[data-callout="missing" i],
+.article-content .callout[data-callout="danger" i],
+.article-content .callout[data-callout="error" i],
+.article-content .callout[data-callout="bug" i] {
+  --callout-color: var(--destructive);
+}
+.article-content .callout[data-callout="example" i] {
+  --callout-color: var(--primary);
+}
+.article-content .callout[data-callout="quote" i],
+.article-content .callout[data-callout="cite" i] {
+  --callout-color: var(--muted-foreground);
+}
+.article-content .callout-title {
+  font-weight: 600;
+  color: var(--callout-color);
+  margin-bottom: 0.4em;
+}
+.article-content .callout-title-icon {
+  display: none;
+}
+.article-content .callout-content > :first-child {
+  margin-top: 0;
+}
+.article-content .callout-content > :last-child {
+  margin-bottom: 0;
+}
+
+.article-content math[display="block"] {
+  display: block;
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin: 1em 0;
+}
+
 .article-content hr {
   border: none;
   border-top: 1px solid var(--border);
