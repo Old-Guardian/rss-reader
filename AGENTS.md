@@ -57,7 +57,7 @@ All scheduled and background work therefore goes through API routes guarded by `
 - Time-of-day features (briefing slots, "Today") are timezone-aware through `src/lib/timezone.ts`.
 
 ### Docker build
-The runner image copies only `.next/standalone` plus an explicit list of `node_modules` packages that the plain-Node scripts need at runtime (pg, Prisma, ioredis, bcryptjs and their dependencies). If you add a runtime dependency to a file in `scripts/`, add it to the `COPY` list in the `Dockerfile`. Packages that must stay external to the Next bundle go in `serverExternalPackages` in `next.config.ts`.
+The runner image copies only `.next/standalone` plus an explicit list of `node_modules` packages that the plain-Node scripts need at runtime (pg, Prisma, ioredis, bcryptjs and their dependencies). If you add a runtime dependency to a file in `scripts/`, add it to the `COPY` list in the `Dockerfile`. `scripts/oneoff/` is the exception: dev-only TypeScript maintenance scripts that import from `src/`, run on the host with `npx tsx --env-file=.env scripts/oneoff/<name>.ts`. They are not in the image and need no `COPY` entry. Packages that must stay external to the Next bundle go in `serverExternalPackages` in `next.config.ts`.
 
 ## Conventions
 
