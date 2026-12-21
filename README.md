@@ -10,7 +10,7 @@
 
 **A self-hosted, AI-powered RSS reader with daily briefings, translation, Telegram delivery and a fast three-panel interface.**
 
-Feed2040 collects your feeds, summarizes and ranks articles with any OpenAI-compatible model, writes a daily briefing, and sends alerts and briefings to Telegram or your browser — all on your own server.
+Feed2040 collects your feeds, summarizes and ranks articles with OpenAI, Anthropic, or any OpenAI-compatible model, writes a daily briefing, includes a multi-turn reading assistant, and sends alerts and briefings to Telegram or your browser — all on your own server.
 
 ---
 
@@ -26,10 +26,12 @@ Feed2040 collects your feeds, summarizes and ranks articles with any OpenAI-comp
 - **Share** — copy or download an article as Markdown or plain text, or use the system share sheet.
 - **Keyboard first** — ⌘K / Ctrl+K command palette and single-key shortcuts.
 
-**AI** (any OpenAI-compatible API: OpenAI, Ollama, OpenRouter, LiteLLM, …)
-- **Summaries & Ask AI** — summarize an article or ask questions about it.
+**AI** (OpenAI, Anthropic, or any OpenAI-compatible API: Ollama, OpenRouter, LiteLLM, …)
+- **Global assistant sidebar** — multi-turn, streaming conversations (`i` shortcut or toolbar button; full-screen drawer on mobile) that remember context across articles and keep generating even if you close the tab.
+- **Summaries & translation fallback** — summarize articles and translate when free translation is unavailable.
 - **Daily briefings** — scheduled, importance-ranked briefings, optionally limited to certain categories.
 - **Suggestions** — tag and category suggestions for articles and feeds.
+- **Per-task model & reasoning defaults** — connect multiple providers, enable multiple models with models.dev capability metadata (overridable manually), and pick models and reasoning effort per task.
 
 **Alerts & delivery**
 - **Alert rules** — keyword rules that notify you and can also mark as read, bookmark or tag matching articles.
@@ -128,27 +130,34 @@ That's it. Open [http://localhost:3000](http://localhost:3000) and create your a
 
 ### AI & Telegram
 
-No environment variables needed: after signing in, set them up in the app under **Settings → AI provider** (API key, endpoint, models) and **Settings → Notifications** (Telegram bot).
+No environment variables needed: after signing in, set them up in the app under **Settings → AI** (providers, enabled models, per-task defaults and language) and **Settings → Notifications** (Telegram bot).
 
-> **Multi-user:** Each user sets their own API keys and Telegram bot in Settings.
+If the server sets `OPENAI_API_KEY` / `OPENAI_BASE_URL` or `ANTHROPIC_API_KEY`, it appears automatically as a read-only **Server default** provider whose models each user can enable.
+
+> **Multi-user:** Each user manages their own providers, API keys, task defaults, conversations, and Telegram bot.
 
 ---
 
 ## AI Providers
 
-Feed2040 talks to any **OpenAI-compatible** API. Set it up under **Settings → AI provider**: paste an API key, optionally an endpoint, then pick the models for summaries and briefings (the model list is loaded from your provider).
+Feed2040 uses the Vercel AI SDK and supports **OpenAI** (Responses API), **Anthropic** (native), and any **OpenAI-compatible** endpoint. Set them up under **Settings → AI**:
 
-| Provider | Endpoint | Notes |
-|----------|----------|-------|
-| **OpenAI** | leave empty | Pay per token |
-| **Ollama** (local) | `http://<ollama-host>:11434/v1` | Free, runs on your hardware; no API key needed |
-| **OpenRouter, LiteLLM, other proxies** | the proxy's `/v1` URL | Use Anthropic, Google, DeepSeek and other models through one key |
+1. Click **Add provider**, choose a type, enter a base URL (required for OpenAI-compatible endpoints) and an optional API key.
+2. Open **Models** to pick from the provider's list or add a model ID manually. Context length, max output, reasoning support, and tool support are filled in from the models.dev catalog and can be overridden per model.
+3. Under **Task defaults**, assign a model and reasoning effort (`Off` / `Low` / `Medium` / `High`, shown only when the model supports reasoning) for **Chat default**, **Summaries**, **Translation**, **Daily briefing**, and **Suggestions**.
+
+| Provider | Type | Endpoint | Notes |
+|----------|------|----------|-------|
+| **OpenAI** | OpenAI | `https://api.openai.com/v1` | Uses Responses API |
+| **Anthropic** | Anthropic | `https://api.anthropic.com` | Native Messages API |
+| **Ollama** (local) | OpenAI compatible | `http://<ollama-host>:11434/v1` | Free, runs on your hardware; no API key needed |
+| **OpenRouter, LiteLLM, other proxies** | OpenAI compatible | the proxy's `/v1` URL | Access many models through one key |
 
 ### Using Ollama (local AI)
 
 1. Install [Ollama](https://ollama.ai) and pull a model: `ollama pull gemma3:12b`
-2. In **Settings → AI provider**, set the endpoint to `http://<your-host-ip>:11434/v1`
-3. Enter the model name (e.g. `gemma3:12b`) and press **Test connection**
+2. In **Settings → AI**, add an **OpenAI compatible** provider with endpoint `http://<your-host-ip>:11434/v1` (no API key required)
+3. Open **Models**, enable `gemma3:12b` (set its context length manually if it isn't in the catalog), and press **Test**
 
 > **Docker users:** the app runs in a container, so use the host's LAN IP rather than `localhost`.
 
@@ -182,7 +191,8 @@ Bot commands: `/digest` (briefing now), `/status`, `/stop` (unlink), `/help`.
 | `b` | Bookmark | `n` / `p` | Next / previous page |
 | `m` | Toggle read | `/` | Focus search |
 | `s` | AI summary | `Esc` | Close article |
-| `t` | Translate | `?` | Show shortcuts |
+| `i` | Toggle AI assistant | `?` | Show shortcuts |
+| `t` | Translate | | |
 
 `⌘K` / `Ctrl+K` opens the command palette to jump to any page, category or feed.
 
@@ -216,7 +226,7 @@ Bot commands: `/digest` (briefing now), `/status`, `/stop` (unlink), `/help`.
 - **Cache:** Redis 7
 - **UI:** shadcn/ui (Base UI), Tailwind CSS 4, Inter, Lucide icons
 - **Auth:** Auth.js / NextAuth v5 (credentials, JWT sessions)
-- **AI:** OpenAI SDK against any OpenAI-compatible endpoint
+- **AI:** Vercel AI SDK 7 (OpenAI, Anthropic, and OpenAI-compatible providers) with models.dev capability metadata
 - **Notifications:** Telegraf (Telegram Bot API), Web Push
 
 ---
@@ -258,12 +268,13 @@ src/
 │   │   └── settings/    # Settings sections
 │   └── api/             # API routes
 ├── components/
+│   ├── assistant/       # Global AI assistant sidebar, chat, history
 │   ├── feed/            # Article list, reading panel, briefing view
 │   ├── layout/          # Sidebar, command palette, header
 │   ├── settings/        # Settings sections
 │   └── ui/              # shadcn/ui components
 ├── lib/
-│   ├── ai/              # AI provider, summaries, briefings
+│   ├── ai/              # Provider registry, effort mapping, catalog, conversations, summaries, briefings
 │   ├── rss/             # Fetching, parsing, alerts
 │   ├── telegram/        # Bot, digest builder
 │   └── hooks/           # Custom React hooks

@@ -4,7 +4,7 @@ This file provides guidance to any AI agents when working with code in this repo
 
 ## Project
 
-Feed2040 is a self-hosted, multi-user RSS reader (Next.js 16 App Router, React 19, TypeScript) with AI summaries/briefings over any OpenAI-compatible API, Telegram delivery, web push and a Fever API for third-party reader apps. Stack: PostgreSQL 16 + Prisma 7 (with the `pg` driver adapter), Redis 7, Auth.js v5 (credentials + JWT), shadcn/ui on Base UI, Tailwind 4.
+Feed2040 is a self-hosted, multi-user RSS reader (Next.js 16 App Router, React 19, TypeScript) with AI summaries/briefings and a multi-turn assistant over OpenAI, Anthropic, and OpenAI-compatible APIs (via the Vercel AI SDK), Telegram delivery, web push and a Fever API for third-party reader apps. Stack: PostgreSQL 16 + Prisma 7 (with the `pg` driver adapter), Redis 7, Auth.js v5 (credentials + JWT), shadcn/ui on Base UI, Tailwind 4.
 
 ## Commands
 
@@ -53,7 +53,10 @@ All scheduled and background work therefore goes through API routes guarded by `
 ### Feeds, AI and delivery
 - `src/lib/rss/`: `refresh.ts` fetches and stores feeds, `parser.ts` / `scraper.ts` parse feeds and fetch full text, `alerts.ts` runs alert rules and saved-search alerts after both cron and manual refreshes, `opml.ts` handles import and export.
 - **Outbound fetches of user-supplied URLs must go through `safeFetchText` in `src/lib/utils/safe-fetch.ts`.** It guards against SSRF with DNS checks, re-validates every redirect and pins the IP. It is server-only.
-- `src/lib/ai/provider.ts` wraps the OpenAI SDK against each user's configured base URL, key and models (`getAIConfig(userId)`). `summarizer.ts` and `digest-service.ts` build on it. The Telegram bot (Telegraf) and its digest formatting are in `src/lib/telegram/`.
+- **AI registry and tasks** (`src/lib/ai/`): all LLM calls go through Vercel AI SDK 7 (`ai`, `@ai-sdk/openai`, `@ai-sdk/anthropic`, `@ai-sdk/openai-compatible`). Each user manages multiple `AIProvider` / `AIModel` rows and per-task defaults (`AITaskSetting`: `chat`, `summary`, `translation`, `briefing`, `suggestions`; briefing scoring uses `summary`). `listProviders` / `resolveTaskModel` in `registry.ts` call `ensureRegistry(userId)` (`legacy-migration.ts`) to sync read-only `source = "server"` rows from instance keys / env vars and lazily migrate legacy columns once (guarded by `AISettings.registryMigratedAt`). `effort.ts` maps unified `off | low | medium | high` levels to provider options and adds a `reasoningAllowance` to task output limits. `summarizer.ts` runs all non-chat tasks through `runTask(userId, task, ...)`; `digest-service.ts` builds on it.
+- **Model capability catalog** (`src/lib/ai/catalog/`): `snapshot.json` holds a trimmed offline snapshot of major providers from models.dev (refresh and commit with `npx tsx scripts/oneoff/update-model-catalog.ts`). `/api/cron/cleanup` refreshes the full catalog into `AppSettings.modelCatalog` daily; `lookupCapabilities` prefers the runtime copy and falls back to `snapshot.json`.
+- **Assistant conversations** (`src/lib/ai/conversation/`, `/api/chat`, `/api/conversations/**`, `src/components/assistant/`): multi-turn streaming conversations persisted with `Conversation`, `ConversationMessage`, and `ConversationContextItem` (plain-text article snapshots via cheerio, `articleId` set null on delete). `POST /api/chat` tees `result.stream` so generation completes and persists usage/parts even if the client disconnects; the UI polls every 3s while a message has `status = "streaming"`. **Known limitation:** active generations live in an in-process `Map<conversationId, AbortController>` (`active.ts`), so `POST /api/conversations/[id]/stop` only works within a single process / container.
+- The Telegram bot (Telegraf) and its digest formatting are in `src/lib/telegram/`.
 - Time-of-day features (briefing slots, "Today") are timezone-aware through `src/lib/timezone.ts`.
 
 ### Docker build
