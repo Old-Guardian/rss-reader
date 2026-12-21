@@ -55,6 +55,20 @@ function decrypt(data: string): string {
   return decrypted;
 }
 
+export function encryptSecret(text: string): string {
+  return encrypt(text);
+}
+
+export function decryptSecret(data: string): string {
+  return decrypt(data);
+}
+
+export function maskSecret(value: string | null | undefined): string | null {
+  if (!value) return null;
+  if (value.length <= 8) return "••••";
+  return `${value.slice(0, 4)}••••${value.slice(-4)}`;
+}
+
 export const SETTING_KEYS = {
   OPENAI_API_KEY: "openai_api_key",
   ANTHROPIC_API_KEY: "anthropic_api_key",

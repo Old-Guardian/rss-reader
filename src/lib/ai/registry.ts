@@ -1,0 +1,270 @@
+import { createOpenAI } from "@ai-sdk/openai";
+import { createAnthropic } from "@ai-sdk/anthropic";
+import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import type { LanguageModel } from "ai";
+import { prisma } from "@/lib/prisma";
+import { decryptSecret, maskSecret } from "@/lib/settings";
+import type { ProviderKind, ReasoningStyle } from "./catalog";
+import {
+  effortToProviderOptions,
+  resolveEffort,
+  type EffortLevel,
+} from "./effort";
+import { ensureRegistry, resolveServerCredentials } from "./legacy-migration";
+
+export type AITask = "chat" | "summary" | "translation" | "briefing" | "suggestions";
+
+export const AI_TASKS: readonly AITask[] = [
+  "chat",
+  "summary",
+  "translation",
+  "briefing",
+  "suggestions",
+];
+
+export interface AIModelDTO {
+  id: string;
+  providerId: string;
+  modelId: string;
+  displayName: string | null;
+  contextLength: number | null;
+  maxOutput: number | null;
+  reasoningStyle: ReasoningStyle;
+  effortValues: string[];
+  supportsTools: boolean;
+  capabilitySource: string;
+  defaultEffort: string;
+}
+
+export interface AIProviderDTO {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  source: "user" | "server";
+  baseUrl: string | null;
+  hasApiKey: boolean;
+  apiKeyMask: string | null;
+  serverConfigured: boolean;
+  models: AIModelDTO[];
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface AIProviderRecord {
+  id: string;
+  name: string;
+  kind: string;
+  source: string;
+  baseUrl: string | null;
+  apiKey: string | null;
+}
+
+export interface AIModelRecord {
+  id: string;
+  providerId: string;
+  modelId: string;
+  displayName: string | null;
+  contextLength: number | null;
+  maxOutput: number | null;
+  reasoningStyle: string | null;
+  effortValues: string[];
+  supportsTools: boolean;
+  capabilitySource: string;
+  defaultEffort: string;
+  provider: AIProviderRecord;
+}
+
+export interface ResolvedTaskModel {
+  model: LanguageModel;
+  record: AIModelRecord;
+  label: string;
+  effort: EffortLevel | null;
+  providerOptions: Record<string, Record<string, unknown>> | undefined;
+}
+
+function safeDecryptKey(ciphertext: string | null | undefined): string | null {
+  if (!ciphertext) return null;
+  try {
+    return decryptSecret(ciphertext);
+  } catch {
+    return null;
+  }
+}
+
+export async function listProviders(userId: string): Promise<AIProviderDTO[]> {
+  await ensureRegistry(userId);
+
+  const [rows, serverOpenAI, serverAnthropic] = await Promise.all([
+    prisma.aIProvider.findMany({
+      where: { userId },
+      include: {
+        models: {
+          orderBy: [{ displayName: "asc" }, { modelId: "asc" }],
+        },
+      },
+      orderBy: [{ source: "asc" }, { createdAt: "asc" }],
+    }),
+    resolveServerCredentials("openai"),
+    resolveServerCredentials("anthropic"),
+  ]);
+
+  return rows.map((p) => {
+    const isServer = p.source === "server";
+    const decrypted = isServer ? null : safeDecryptKey(p.apiKey);
+    const serverConfigured = isServer
+      ? p.kind === "openai"
+        ? serverOpenAI.configured
+        : p.kind === "anthropic"
+          ? serverAnthropic.configured
+          : false
+      : true;
+
+    return {
+      id: p.id,
+      name: p.name,
+      kind: p.kind as ProviderKind,
+      source: isServer ? "server" : "user",
+      baseUrl: p.baseUrl,
+      hasApiKey: isServer ? serverConfigured : Boolean(p.apiKey),
+      apiKeyMask: isServer ? null : maskSecret(decrypted),
+      serverConfigured,
+      models: p.models.map((m) => ({
+        id: m.id,
+        providerId: m.providerId,
+        modelId: m.modelId,
+        displayName: m.displayName,
+        contextLength: m.contextLength,
+        maxOutput: m.maxOutput,
+        reasoningStyle: (m.reasoningStyle as ReasoningStyle) ?? null,
+        effortValues: m.effortValues,
+        supportsTools: m.supportsTools,
+        capabilitySource: m.capabilitySource,
+        defaultEffort: m.defaultEffort,
+      })),
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt,
+    };
+  });
+}
+
+/**
+ * Construct an AI SDK LanguageModel for a provider record and model ID.
+ * Server providers pull live credentials from AppSettings / env (I1).
+ */
+export async function getLanguageModel(
+  providerRecord: AIProviderRecord,
+  modelId: string
+): Promise<LanguageModel> {
+  const kind = providerRecord.kind as ProviderKind;
+
+  let apiKey: string | null = null;
+  let baseUrl: string | null = providerRecord.baseUrl || null;
+
+  if (providerRecord.source === "server") {
+    if (kind === "openai" || kind === "anthropic") {
+      const creds = await resolveServerCredentials(kind);
+      if (!creds.configured) {
+        throw new Error(`Server default provider (${kind}) is not configured`);
+      }
+      apiKey = creds.apiKey;
+      baseUrl = creds.baseUrl;
+    } else {
+      throw new Error(`Unsupported server provider kind: ${kind}`);
+    }
+  } else {
+    apiKey = safeDecryptKey(providerRecord.apiKey);
+  }
+
+  if (kind === "openai") {
+    const provider = createOpenAI({
+      apiKey: apiKey || "ollama",
+      ...(baseUrl ? { baseURL: baseUrl } : {}),
+    });
+    return provider(modelId);
+  }
+
+  if (kind === "anthropic") {
+    if (!apiKey) {
+      throw new Error(`API key is missing for provider "${providerRecord.name}"`);
+    }
+    const provider = createAnthropic({
+      apiKey,
+      ...(baseUrl ? { baseURL: baseUrl } : {}),
+    });
+    return provider(modelId);
+  }
+
+  // openai-compatible
+  if (!baseUrl) {
+    throw new Error(`Base URL is required for provider "${providerRecord.name}"`);
+  }
+  const provider = createOpenAICompatible({
+    name: "compat",
+    baseURL: baseUrl,
+    apiKey: apiKey || "ollama",
+  });
+  return provider(modelId);
+}
+
+/**
+ * Resolve the model and effort setting for a task.
+ * Fallback order: task setting -> "chat" setting -> first enabled model.
+ */
+export async function resolveTaskModel(
+  userId: string,
+  task: AITask
+): Promise<ResolvedTaskModel | null> {
+  await ensureRegistry(userId);
+
+  const settings = await prisma.aITaskSetting.findMany({
+    where: {
+      userId,
+      task: task === "chat" ? "chat" : { in: [task, "chat"] },
+    },
+    include: {
+      model: {
+        include: { provider: true },
+      },
+    },
+  });
+
+  const taskSetting = settings.find((s) => s.task === task) ?? null;
+  const chatSetting = settings.find((s) => s.task === "chat") ?? null;
+
+  let record: AIModelRecord | null = null;
+  let requestedEffort: string | null = null;
+
+  if (taskSetting?.model) {
+    record = taskSetting.model;
+    requestedEffort = taskSetting.effort ?? record.defaultEffort;
+  } else if (chatSetting?.model) {
+    record = chatSetting.model;
+    requestedEffort = taskSetting?.effort ?? chatSetting.effort ?? record.defaultEffort;
+  } else {
+    // Fallback to the first enabled model for this user
+    record = await prisma.aIModel.findFirst({
+      where: { provider: { userId } },
+      include: { provider: true },
+      orderBy: [{ provider: { source: "asc" } }, { createdAt: "asc" }],
+    });
+    requestedEffort = taskSetting?.effort ?? record?.defaultEffort ?? null;
+  }
+
+  if (!record) return null;
+
+  const model = await getLanguageModel(record.provider, record.modelId);
+  const effort = resolveEffort(record, requestedEffort);
+  const providerOptions = effortToProviderOptions(
+    record.provider.kind as ProviderKind,
+    record,
+    effort
+  );
+
+  return {
+    model,
+    record,
+    label: `${record.provider.name} / ${record.modelId}`,
+    effort,
+    providerOptions,
+  };
+}
