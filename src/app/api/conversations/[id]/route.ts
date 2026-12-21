@@ -1,0 +1,173 @@
+import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { auth } from "@/lib/auth";
+import { prisma } from "@/lib/prisma";
+import { abortActiveGeneration } from "@/lib/ai/conversation/active";
+
+const STALE_STREAMING_MS = 10 * 60 * 1000;
+
+const renameSchema = z.object({
+  title: z.string().trim().min(1, "Title is required").max(120),
+});
+
+export async function GET(
+  _req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+): Promise<NextResponse> {
+  const session = await auth();
+  if (!session?.user?.id) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const { id } = await context.params;
+
+  try {
+    const conv = await prisma.conversation.findFirst({
+      where: { id, userId: session.user.id },
+      select: {
+        id: true,
+        title: true,
+        createdAt: true,
+        lastMessageAt: true,
+        contextItems: {
+          orderBy: { createdAt: "asc" },
+          select: {
+            id: true,
+            kind: true,
+            articleId: true,
+            title: true,
+            url: true,
+            sourceName: true,
+            createdAt: true,
+          },
+        },
+        messages: {
+          orderBy: { seq: "asc" },
+          select: {
+            id: true,
+            seq: true,
+            role: true,
+            parts: true,
+            status: true,
+            error: true,
+            modelLabel: true,
+            effort: true,
+            inputTokens: true,
+            outputTokens: true,
+            reasoningTokens: true,
+            omittedTurns: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+
+    if (!conv) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    // Expire any stale "streaming" messages older than 10 minutes (I6)
+    const staleCutoff = Date.now() - STALE_STREAMING_MS;
+    const staleIds = conv.messages
+      .filter((m) => m.status === "streaming" && m.createdAt.getTime() < staleCutoff)
+      .map((m) => m.id);
+
+    if (staleIds.length > 0) {
+      await prisma.conversationMessage.updateMany({
+        where: { id: { in: staleIds } },
+        data: { status: "error", error: "Generation timed out" },
+      });
+      for (const m of conv.messages) {
+        if (staleIds.includes(m.id)) {
+          m.status = "error";
+          m.error = "Generation timed out";
+        }
+      }
+    }
+
+    return NextResponse.json({ data: conv });
+  } catch (error) {
+    console.error("Get conversation error:", error);
+    return NextResponse.json(
+      { error: "Failed to load conversation" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function PATCH(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+): Promise<NextResponse> {
+  const session = await auth();
+  if (!session?.user?.id) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const { id } = await context.params;
+
+  try {
+    const body = await req.json();
+    const parsed = renameSchema.parse(body);
+
+    const existing = await prisma.conversation.findFirst({
+      where: { id, userId: session.user.id },
+      select: { id: true },
+    });
+    if (!existing) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    const updated = await prisma.conversation.update({
+      where: { id: existing.id },
+      data: { title: parsed.title },
+      select: { id: true, title: true, lastMessageAt: true },
+    });
+
+    return NextResponse.json({ data: updated });
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      return NextResponse.json(
+        { error: error.issues[0].message },
+        { status: 400 }
+      );
+    }
+    console.error("Rename conversation error:", error);
+    return NextResponse.json(
+      { error: "Failed to rename conversation" },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(
+  _req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+): Promise<NextResponse> {
+  const session = await auth();
+  if (!session?.user?.id) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const { id } = await context.params;
+
+  try {
+    const existing = await prisma.conversation.findFirst({
+      where: { id, userId: session.user.id },
+      select: { id: true },
+    });
+    if (!existing) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    abortActiveGeneration(existing.id);
+    await prisma.conversation.delete({ where: { id: existing.id } });
+    return NextResponse.json({ data: { deleted: true } });
+  } catch (error) {
+    console.error("Delete conversation error:", error);
+    return NextResponse.json(
+      { error: "Failed to delete conversation" },
+      { status: 500 }
+    );
+  }
+}
