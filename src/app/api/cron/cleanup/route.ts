@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { verifyCronAuth } from "@/lib/cron-auth";
 import { getAppSetting } from "@/lib/settings";
+import { refreshModelCatalog } from "@/lib/ai/catalog";
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!verifyCronAuth(req)) {
@@ -9,12 +10,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   }
 
   try {
+    const catalogResult = await refreshModelCatalog();
+
     const retentionDaysValue = await getAppSetting("retentionDays");
     const retentionDays = retentionDaysValue ? parseInt(retentionDaysValue, 10) : 0;
 
     if (!retentionDays || retentionDays <= 0) {
       return NextResponse.json({
-        data: { deleted: 0, message: "Retention policy disabled (set to never)" },
+        data: {
+          deleted: 0,
+          message: "Retention policy disabled (set to never)",
+          catalogUpdated: catalogResult.updated,
+        },
       });
     }
 
@@ -43,7 +50,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     );
 
     return NextResponse.json({
-      data: { deleted: result.count },
+      data: {
+        deleted: result.count,
+        catalogUpdated: catalogResult.updated,
+      },
     });
   } catch (error) {
     console.error("[Cleanup] Error:", error);
