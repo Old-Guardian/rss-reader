@@ -10,12 +10,17 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "^4.0.126",
+    "@ai-sdk/openai": "^4.0.142",
+    "@ai-sdk/openai-compatible": "^3.0.110",
+    "@ai-sdk/react": "^4.0.212",
     "@anthropic-ai/sdk": "^0.78.0",
     "@base-ui/react": "^1.2.0",
     "@prisma/adapter-pg": "^7.7.0",
     "@prisma/client": "^7.7.0",
     "@types/web-push": "^3.6.4",
     "@vitalets/google-translate-api": "^9.2.1",
+    "ai": "^7.1.16",
     "bcryptjs": "^3.0.3",
     "cheerio": "^1.2.0",
     "class-variance-authority": "^0.7.1",
