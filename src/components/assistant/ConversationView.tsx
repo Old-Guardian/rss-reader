@@ -78,11 +78,6 @@ export function ConversationView({
   const [dbStreaming, setDbStreaming] = useState(false);
   const [stopping, setStopping] = useState(false);
 
-  const pendingRef = useRef(pendingAttachments);
-  useEffect(() => {
-    pendingRef.current = pendingAttachments;
-  }, [pendingAttachments]);
-
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
@@ -90,9 +85,15 @@ export function ConversationView({
     () =>
       new DefaultChatTransport<AssistantUIMessage>({
         api: "/api/chat",
-        prepareSendMessagesRequest: ({ messages: outgoing }) => {
+        // Attachments travel in the per-send `body` option: handleSend captures
+        // them before clearing the pending chips, so a re-render can't drop them.
+        prepareSendMessagesRequest: ({ messages: outgoing, body }) => {
           const last = outgoing[outgoing.length - 1];
-          const attachArticleIds = pendingRef.current.map((a) => a.id);
+          const attachArticleIds = Array.isArray(body?.attachArticleIds)
+            ? (body.attachArticleIds as unknown[]).filter(
+                (id): id is string => typeof id === "string"
+              )
+            : [];
           return {
             body: {
               conversationId,
@@ -193,26 +194,38 @@ export function ConversationView({
       clearError();
       setInput("");
 
-      const toAttach = pendingRef.current;
+      const attachArticleIds = pendingAttachments.map((a) => a.id);
       // Optimistically move pending attachments into server flow and clear pending chips
       if (isNew) {
         markConversationCreated();
       }
-      if (toAttach.length > 0) {
+      if (attachArticleIds.length > 0) {
         clearPending();
       }
 
       try {
-        await sendMessage({ text: trimmed });
+        await sendMessage(
+          { text: trimmed },
+          attachArticleIds.length > 0 ? { body: { attachArticleIds } } : undefined
+        );
         // After sending completes (or starts), sync contextItems if attachments were sent
-        if (toAttach.length > 0) {
+        if (attachArticleIds.length > 0) {
           void loadConversation(false);
         }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "Failed to send message");
       }
     },
-    [isBusy, clearError, isNew, markConversationCreated, clearPending, sendMessage, loadConversation]
+    [
+      isBusy,
+      clearError,
+      isNew,
+      pendingAttachments,
+      markConversationCreated,
+      clearPending,
+      sendMessage,
+      loadConversation,
+    ]
   );
 
   const handleStop = useCallback(async () => {

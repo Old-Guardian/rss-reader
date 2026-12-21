@@ -5,7 +5,7 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import { getLanguageModel } from "@/lib/ai/registry";
-import { effortToProviderOptions, reasoningAllowance, resolveEffort } from "@/lib/ai/effort";
+import { effortToProviderOptions, outputTokenLimit, resolveEffort } from "@/lib/ai/effort";
 import type { ProviderKind } from "@/lib/ai/catalog";
 
 const testSchema = z.object({
@@ -64,7 +64,7 @@ export async function POST(
       model: languageModel,
       instructions: "You are a helpful assistant. Respond briefly.",
       prompt: "Say hello in one sentence and confirm you are working.",
-      maxOutputTokens: 64 + reasoningAllowance(effort),
+      maxOutputTokens: outputTokenLimit(64, effort, modelRecord?.maxOutput),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       ...(providerOptions ? { providerOptions: providerOptions as any } : {}),
       abortSignal: AbortSignal.timeout(30_000),

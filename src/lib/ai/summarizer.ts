@@ -1,6 +1,6 @@
 import { generateText } from "ai";
 import { prisma } from "@/lib/prisma";
-import { reasoningAllowance } from "./effort";
+import { outputTokenLimit } from "./effort";
 import { resolveTaskModel, type AITask } from "./registry";
 
 const LANGUAGE_NAMES: Record<string, string> = {
@@ -53,7 +53,11 @@ export async function runTask(
     model: resolved.model,
     instructions: options.instructions,
     prompt: options.prompt,
-    maxOutputTokens: options.maxOutputTokens + reasoningAllowance(resolved.effort),
+    maxOutputTokens: outputTokenLimit(
+      options.maxOutputTokens,
+      resolved.effort,
+      resolved.record.maxOutput
+    ),
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     ...(resolved.providerOptions ? { providerOptions: resolved.providerOptions as any } : {}),
     abortSignal: AbortSignal.timeout(120_000),

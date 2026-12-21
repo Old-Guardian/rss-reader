@@ -178,30 +178,27 @@ export async function ensureRegistry(userId: string): Promise<void> {
     openaiBaseUrl = official ? null : legacyKeys?.openaiBaseUrl?.trim() || null;
   }
 
+  // The legacy `model` / `digestModel` columns were only ever sent to the
+  // OpenAI-compatible endpoint, and they default to OpenAI model IDs. Seed them
+  // only under an OpenAI-family provider, never under Anthropic.
   const targetKindForModels: ProviderKind | null = hasLegacyOpenAI
     ? openaiKind
     : serverIds.openaiId
       ? "openai"
-      : hasLegacyAnthropic
-        ? "anthropic"
-        : serverIds.anthropicId
-          ? "anthropic"
-          : null;
+      : null;
 
   const targetBaseUrlForModels = hasLegacyOpenAI
     ? openaiBaseUrl
     : serverIds.openaiId
       ? process.env.OPENAI_BASE_URL || null
-      : hasLegacyAnthropic
-        ? legacyKeys?.anthropicBaseUrl || null
-        : null;
+      : null;
 
   const chatModelId = aiSettings?.model?.trim() || null;
   const digestModelId = aiSettings?.digestModel?.trim() || null;
 
   const shouldSeedModels =
     Boolean(targetKindForModels) &&
-    (hasLegacyOpenAI || hasLegacyAnthropic || hasLegacyModels) &&
+    (hasLegacyOpenAI || hasLegacyModels) &&
     Boolean(chatModelId || digestModelId);
 
   const [chatCaps, digestCaps] = shouldSeedModels
@@ -224,7 +221,6 @@ export async function ensureRegistry(userId: string): Promise<void> {
     if (current?.registryMigratedAt) return;
 
     let primaryOpenAIProviderId: string | null = null;
-    let legacyAnthropicProviderId: string | null = null;
 
     if (hasLegacyOpenAI) {
       const created = await tx.aIProvider.create({
@@ -243,7 +239,7 @@ export async function ensureRegistry(userId: string): Promise<void> {
     }
 
     if (hasLegacyAnthropic) {
-      const created = await tx.aIProvider.create({
+      await tx.aIProvider.create({
         data: {
           userId,
           name: "Anthropic",
@@ -255,15 +251,9 @@ export async function ensureRegistry(userId: string): Promise<void> {
         },
         select: { id: true },
       });
-      legacyAnthropicProviderId = created.id;
     }
 
-    const targetProviderId =
-      primaryOpenAIProviderId ??
-      serverIds.openaiId ??
-      legacyAnthropicProviderId ??
-      serverIds.anthropicId ??
-      null;
+    const targetProviderId = primaryOpenAIProviderId ?? serverIds.openaiId ?? null;
 
     if (shouldSeedModels && targetProviderId) {
       const upsertModel = async (

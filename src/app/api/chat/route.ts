@@ -12,7 +12,7 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import { resolveTaskModel } from "@/lib/ai/registry";
-import { reasoningAllowance } from "@/lib/ai/effort";
+import { outputTokenLimit } from "@/lib/ai/effort";
 import {
   registerActiveGeneration,
   unregisterActiveGeneration,
@@ -23,7 +23,10 @@ import {
   buildConversationMessages,
   reserveOutputTokens,
 } from "@/lib/ai/conversation/prompt";
-import { generateConversationTitle } from "@/lib/ai/conversation/title";
+import {
+  generateConversationTitle,
+  setFallbackConversationTitle,
+} from "@/lib/ai/conversation/title";
 
 const MAX_USER_CHARS = 20_000;
 const STALE_STREAMING_MS = 10 * 60 * 1000;
@@ -165,14 +168,19 @@ async function consumeAndPersist(opts: {
     unregisterActiveGeneration(opts.conversationId, opts.controller);
   }
 
-  // D17: generate a title asynchronously after the first completed turn
-  if (opts.isFirstTurn && finalStatus === "complete") {
-    void generateConversationTitle(
-      opts.userId,
-      opts.conversationId,
-      opts.userText,
-      assistantText
-    );
+  // D17: generate a title asynchronously after the first completed turn; a
+  // stopped or failed first turn falls back to the first user message.
+  if (opts.isFirstTurn) {
+    if (finalStatus === "complete") {
+      void generateConversationTitle(
+        opts.userId,
+        opts.conversationId,
+        opts.userText,
+        assistantText
+      );
+    } else {
+      void setFallbackConversationTitle(opts.userId, opts.conversationId, opts.userText);
+    }
   }
 }
 
@@ -346,9 +354,11 @@ export async function POST(req: NextRequest): Promise<Response> {
       }),
     ]);
 
-    const maxOutputTokens =
-      Math.min(reserveOutputTokens(resolved.record.maxOutput), 8192) +
-      reasoningAllowance(resolved.effort);
+    const maxOutputTokens = outputTokenLimit(
+      Math.min(reserveOutputTokens(resolved.record.maxOutput), 8192),
+      resolved.effort,
+      resolved.record.maxOutput
+    );
 
     const result = streamText({
       model: resolved.model,

@@ -141,3 +141,16 @@ export function reasoningAllowance(effort: EffortLevel | null | undefined): numb
   if (!effort) return 0;
   return REASONING_ALLOWANCE[effort] ?? 0;
 }
+
+/**
+ * Task output limit plus the reasoning allowance, capped at the model's max
+ * output when known: providers reject requests whose max tokens exceed it.
+ */
+export function outputTokenLimit(
+  base: number,
+  effort: EffortLevel | null | undefined,
+  maxOutput: number | null | undefined
+): number {
+  const desired = base + reasoningAllowance(effort);
+  return maxOutput && maxOutput > 0 ? Math.min(desired, maxOutput) : desired;
+}
