@@ -34,22 +34,11 @@ export async function GET(): Promise<NextResponse> {
   try {
     const userId = session.user.id;
 
-    const [userOpenai, userAnthropic, userTelegram] = await Promise.all([
-      getUserApiKey(userId, "openaiApiKey"),
-      getUserApiKey(userId, "anthropicApiKey"),
-      getUserApiKey(userId, "telegramBotToken"),
-    ]);
-
-    const [globalOpenai, globalAnthropic, globalTelegram] = await Promise.all([
-      getAppSetting(SETTING_KEYS.OPENAI_API_KEY),
-      getAppSetting(SETTING_KEYS.ANTHROPIC_API_KEY),
-      getAppSetting(SETTING_KEYS.TELEGRAM_BOT_TOKEN),
-    ]);
+    const userTelegram = await getUserApiKey(userId, "telegramBotToken");
+    const globalTelegram = await getAppSetting(SETTING_KEYS.TELEGRAM_BOT_TOKEN);
 
     return NextResponse.json({
       data: {
-        openai: resolveKeyInfo(userOpenai, globalOpenai, process.env.OPENAI_API_KEY),
-        anthropic: resolveKeyInfo(userAnthropic, globalAnthropic, process.env.ANTHROPIC_API_KEY),
         telegram: resolveKeyInfo(userTelegram, globalTelegram, process.env.TELEGRAM_BOT_TOKEN),
       },
     });
@@ -77,7 +66,7 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
     }
 
     const column = settingKeyToColumn(key);
-    if (!column) {
+    if (column !== "telegramBotToken") {
       return NextResponse.json({ error: "Invalid key" }, { status: 400 });
     }
 
@@ -113,7 +102,7 @@ export async function DELETE(req: NextRequest): Promise<NextResponse> {
     }
 
     const column = settingKeyToColumn(key);
-    if (!column) {
+    if (column !== "telegramBotToken") {
       return NextResponse.json({ error: "Invalid key" }, { status: 400 });
     }
 
