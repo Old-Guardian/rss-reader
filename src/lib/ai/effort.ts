@@ -136,10 +136,19 @@ const REASONING_ALLOWANCE: Record<EffortLevel, number> = {
 /**
  * Extra output token budget added to task limits when reasoning is enabled so
  * small task limits (e.g. 300 / 700 tokens) aren't exhausted by thinking tokens.
+ * Anthropic counts the thinking budget inside max_tokens and requires
+ * max_tokens > budget_tokens, so its allowance never falls below that budget
+ * (High: 24576).
  */
-export function reasoningAllowance(effort: EffortLevel | null | undefined): number {
-  if (!effort) return 0;
-  return REASONING_ALLOWANCE[effort] ?? 0;
+export function reasoningAllowance(
+  kind: ProviderKind,
+  effort: EffortLevel | null | undefined
+): number {
+  if (!effort || effort === "off") return 0;
+  const allowance = REASONING_ALLOWANCE[effort];
+  return kind === "anthropic"
+    ? Math.max(allowance, ANTHROPIC_BUDGET_TOKENS[effort])
+    : allowance;
 }
 
 /**
@@ -147,10 +156,11 @@ export function reasoningAllowance(effort: EffortLevel | null | undefined): numb
  * output when known: providers reject requests whose max tokens exceed it.
  */
 export function outputTokenLimit(
+  kind: ProviderKind,
   base: number,
   effort: EffortLevel | null | undefined,
   maxOutput: number | null | undefined
 ): number {
-  const desired = base + reasoningAllowance(effort);
+  const desired = base + reasoningAllowance(kind, effort);
   return maxOutput && maxOutput > 0 ? Math.min(desired, maxOutput) : desired;
 }

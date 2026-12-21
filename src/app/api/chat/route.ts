@@ -13,6 +13,7 @@ import { prisma } from "@/lib/prisma";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import { resolveTaskModel } from "@/lib/ai/registry";
 import { outputTokenLimit } from "@/lib/ai/effort";
+import type { ProviderKind } from "@/lib/ai/catalog";
 import {
   registerActiveGeneration,
   unregisterActiveGeneration,
@@ -355,6 +356,7 @@ export async function POST(req: NextRequest): Promise<Response> {
     ]);
 
     const maxOutputTokens = outputTokenLimit(
+      resolved.record.provider.kind as ProviderKind,
       Math.min(reserveOutputTokens(resolved.record.maxOutput), 8192),
       resolved.effort,
       resolved.record.maxOutput

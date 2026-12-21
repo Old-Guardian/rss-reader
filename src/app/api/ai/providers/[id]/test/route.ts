@@ -64,7 +64,12 @@ export async function POST(
       model: languageModel,
       instructions: "You are a helpful assistant. Respond briefly.",
       prompt: "Say hello in one sentence and confirm you are working.",
-      maxOutputTokens: outputTokenLimit(64, effort, modelRecord?.maxOutput),
+      maxOutputTokens: outputTokenLimit(
+        provider.kind as ProviderKind,
+        64,
+        effort,
+        modelRecord?.maxOutput
+      ),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       ...(providerOptions ? { providerOptions: providerOptions as any } : {}),
       abortSignal: AbortSignal.timeout(30_000),
