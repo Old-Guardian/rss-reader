@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAppSetting, SETTING_KEYS } from "@/lib/settings";
 import { lookupCapabilities, type ProviderKind } from "./catalog";
@@ -40,6 +41,29 @@ export async function resolveServerCredentials(
   };
 }
 
+// The user row exists even before AISettings does. Serialize registry writes
+// across processes without blocking foreign-key checks on unrelated user data.
+function withRegistryLock<T>(
+  userId: string,
+  run: (tx: Prisma.TransactionClient) => Promise<T>
+): Promise<T> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR NO KEY UPDATE`;
+    return run(tx);
+  }, { isolationLevel: "ReadCommitted" });
+}
+
+async function readServerIds(db: Prisma.TransactionClient, userId: string) {
+  const rows = await db.aIProvider.findMany({
+    where: { userId, source: "server" },
+    select: { id: true, kind: true },
+  });
+  return {
+    openaiId: rows.find((p) => p.kind === "openai")?.id ?? null,
+    anthropicId: rows.find((p) => p.kind === "anthropic")?.id ?? null,
+  };
+}
+
 /**
  * Ensure `source = "server"` provider rows exist for any server-configured
  * credentials (I2). Existing rows are never deleted if credentials are later
@@ -50,48 +74,37 @@ export async function ensureServerProviders(userId: string): Promise<{
   anthropicId: string | null;
 }> {
   const [existing, openaiCreds, anthropicCreds] = await Promise.all([
-    prisma.aIProvider.findMany({
-      where: { userId, source: "server" },
-      select: { id: true, kind: true },
-    }),
+    readServerIds(prisma, userId),
     resolveServerCredentials("openai"),
     resolveServerCredentials("anthropic"),
   ]);
 
-  let openaiId = existing.find((p) => p.kind === "openai")?.id ?? null;
-  let anthropicId = existing.find((p) => p.kind === "anthropic")?.id ?? null;
-
-  if (!openaiId && openaiCreds.configured) {
-    const created = await prisma.aIProvider.create({
-      data: {
-        userId,
-        name: "Server Default (OpenAI)",
-        kind: "openai",
-        source: "server",
-        baseUrl: null,
-        apiKey: null,
-      },
-      select: { id: true },
-    });
-    openaiId = created.id;
+  if (
+    (!openaiCreds.configured || existing.openaiId) &&
+    (!anthropicCreds.configured || existing.anthropicId)
+  ) {
+    return existing;
   }
 
-  if (!anthropicId && anthropicCreds.configured) {
-    const created = await prisma.aIProvider.create({
-      data: {
-        userId,
-        name: "Server Default (Anthropic)",
-        kind: "anthropic",
-        source: "server",
-        baseUrl: null,
-        apiKey: null,
-      },
-      select: { id: true },
-    });
-    anthropicId = created.id;
-  }
+  return withRegistryLock(userId, async (tx) => {
+    // Another request may have created either provider while we waited.
+    const ids = await readServerIds(tx, userId);
+    const createServerProvider = async (kind: "openai" | "anthropic", name: string) => {
+      const provider = await tx.aIProvider.create({
+        data: { userId, name, kind, source: "server" },
+        select: { id: true },
+      });
+      return provider.id;
+    };
 
-  return { openaiId, anthropicId };
+    if (openaiCreds.configured && !ids.openaiId) {
+      ids.openaiId = await createServerProvider("openai", "Server Default (OpenAI)");
+    }
+    if (anthropicCreds.configured && !ids.anthropicId) {
+      ids.anthropicId = await createServerProvider("anthropic", "Server Default (Anthropic)");
+    }
+    return ids;
+  });
 }
 
 function isOfficialOpenAIBaseUrl(url: string | null | undefined): boolean {
@@ -202,8 +215,8 @@ export async function ensureRegistry(userId: string): Promise<void> {
       ])
     : [null, null];
 
-  await prisma.$transaction(async (tx) => {
-    // Re-check inside transaction to avoid concurrent double migration
+  await withRegistryLock(userId, async (tx) => {
+    // Re-read after locking so we see the previous transaction’s completion marker.
     const current = await tx.aISettings.findUnique({
       where: { userId },
       select: { registryMigratedAt: true },
@@ -290,24 +303,18 @@ export async function ensureRegistry(userId: string): Promise<void> {
         : null;
 
       // D13: legacy model -> chat, summary, translation; legacy digestModel -> briefing
-      if (chatModelRow) {
-        for (const task of ["chat", "summary", "translation"] as const) {
-          await tx.aITaskSetting.upsert({
-            where: { userId_task: { userId, task } },
-            create: { userId, task, modelId: chatModelRow.id, effort: null },
-            update: {},
-          });
-        }
+      const defaults = chatModelRow
+        ? ["chat", "summary", "translation"].map((task) => ({
+            userId, task, modelId: chatModelRow.id,
+          }))
+        : [];
+      const briefingModelId = digestModelRow?.id ?? chatModelRow?.id;
+      if (briefingModelId) {
+        defaults.push({ userId, task: "briefing", modelId: briefingModelId });
       }
 
-      const briefingModelId = digestModelRow?.id ?? chatModelRow?.id ?? null;
-      if (briefingModelId) {
-        await tx.aITaskSetting.upsert({
-          where: { userId_task: { userId, task: "briefing" } },
-          create: { userId, task: "briefing", modelId: briefingModelId, effort: null },
-          update: {},
-        });
-      }
+      // Never overwrite a task setting saved independently of the migration.
+      await tx.aITaskSetting.createMany({ data: defaults, skipDuplicates: true });
     }
 
     await tx.aISettings.upsert({
