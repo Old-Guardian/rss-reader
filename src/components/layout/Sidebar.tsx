@@ -12,6 +12,7 @@ import {
   Rss,
   Bookmark,
   Library as LibraryIcon,
+  MessageSquare,
   Search,
   Bell,
   Trash2,
@@ -44,6 +45,7 @@ import {
   GraduationCap,
   type LucideIcon,
 } from "lucide-react";
+import { useAssistant } from "@/components/assistant/AssistantProvider";
 import { OPEN_COMMAND_PALETTE } from "@/components/layout/CommandPalette";
 import { FeedContextMenu } from "@/components/feed/FeedContextMenu";
 import { FeedEditDialog } from "@/components/feed/FeedEditDialog";
@@ -118,6 +120,45 @@ const NAV_ITEMS = [
 type SidebarProps = {
   onNavigate?: () => void;
 };
+
+const rowBase =
+  "relative flex min-h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] transition-colors duration-150";
+const rowIdle = "text-sidebar-foreground hover:bg-sidebar-accent hover:text-foreground";
+const rowOn = "bg-sidebar-accent text-foreground";
+
+function AssistantNavButton({ collapsed, onNavigate }: SidebarProps & { collapsed: boolean }) {
+  const { open, toggle } = useAssistant();
+  const button = (
+    <button
+      type="button"
+      aria-label="AI Assistant"
+      aria-expanded={open}
+      aria-keyshortcuts="i"
+      onClick={() => {
+        toggle();
+        onNavigate?.();
+      }}
+      className={cn(rowBase, open ? rowOn : rowIdle, collapsed && "justify-center px-0")}
+    >
+      <MessageSquare size={17} className={cn("shrink-0", open && "text-primary")} aria-hidden />
+      {!collapsed && (
+        <>
+          <span className="flex-1 truncate text-left">AI Assistant</span>
+          <kbd aria-hidden className="hidden rounded border border-sidebar-border px-1.5 text-[10.5px] font-medium text-muted-foreground md:inline">
+            i
+          </kbd>
+        </>
+      )}
+    </button>
+  );
+
+  return collapsed ? (
+    <Tooltip>
+      <TooltipTrigger render={button} />
+      <TooltipContent side="right">AI Assistant (i)</TooltipContent>
+    </Tooltip>
+  ) : button;
+}
 
 export function Sidebar({ onNavigate }: SidebarProps) {
   return (
@@ -274,11 +315,6 @@ function SidebarInner({ onNavigate }: { onNavigate?: () => void }) {
     return pathname === item.href || pathname.startsWith(item.href + "/");
   };
 
-  const rowBase =
-    "relative flex min-h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] transition-colors duration-150";
-  const rowIdle = "text-sidebar-foreground hover:bg-sidebar-accent hover:text-foreground";
-  const rowOn = "bg-sidebar-accent text-foreground";
-
   return (
     <aside
       className={cn(
@@ -373,6 +409,7 @@ function SidebarInner({ onNavigate }: { onNavigate?: () => void }) {
               <div key={item.href}>{link}</div>
             );
           })}
+          <AssistantNavButton collapsed={collapsed} onNavigate={onNavigate} />
         </nav>
 
         {/* Categories + feeds */}
