@@ -1,15 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { resolveSecretKey, getUserBaseUrl, setUserBaseUrl } from "@/lib/settings";
 import { z } from "zod";
 
 const aiSettingsSchema = z.object({
-  model: z.string().min(1).optional(),
-  digestModel: z.string().min(1).optional(),
   autoSummarize: z.boolean().optional(),
   language: z.string().min(2).optional(),
-  baseUrl: z.string().url().optional().nullable(),
   briefingEnabled: z.boolean().optional(),
   briefingTimes: z.array(z.string()).optional(),
   briefingTimezone: z.string().optional(),
@@ -29,16 +25,9 @@ export async function GET(): Promise<NextResponse> {
       where: { userId },
     });
 
-    const apiKey = await resolveSecretKey(userId, "openaiApiKey", "OPENAI_API_KEY");
-    const baseUrl = await getUserBaseUrl(userId, "openaiBaseUrl");
-
     const defaults = {
-      model: "gpt-4o-mini",
-      digestModel: "gpt-4o",
       autoSummarize: false,
       language: "en",
-      baseUrl: baseUrl || "",
-      keyConfigured: !!apiKey,
       briefingEnabled: false,
       briefingTimes: [],
       briefingTimezone: "Europe/Istanbul",
@@ -52,12 +41,8 @@ export async function GET(): Promise<NextResponse> {
 
     return NextResponse.json({
       data: {
-        model: aiSettings.model || defaults.model,
-        digestModel: aiSettings.digestModel || defaults.digestModel,
         autoSummarize: aiSettings.autoSummarize,
         language: aiSettings.language || defaults.language,
-        baseUrl: baseUrl || "",
-        keyConfigured: !!apiKey,
         briefingEnabled: aiSettings.briefingEnabled,
         briefingTimes: aiSettings.briefingTimes,
         briefingTimezone: aiSettings.briefingTimezone,
@@ -84,17 +69,10 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
     const body = await req.json();
     const data = aiSettingsSchema.parse(body);
 
-    if (data.baseUrl !== undefined) {
-      await setUserBaseUrl(session.user.id, "openaiBaseUrl", data.baseUrl || null);
-    }
-
     await prisma.aISettings.upsert({
       where: { userId: session.user.id },
       create: {
         userId: session.user.id,
-        provider: "openai",
-        model: data.model ?? "gpt-4o-mini",
-        digestModel: data.digestModel ?? "gpt-4o",
         autoSummarize: data.autoSummarize ?? false,
         language: data.language ?? "en",
         briefingEnabled: data.briefingEnabled ?? false,
@@ -104,8 +82,6 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
         briefingCategories: data.briefingCategories ?? [],
       },
       update: {
-        ...(data.model !== undefined && { model: data.model }),
-        ...(data.digestModel !== undefined && { digestModel: data.digestModel }),
         ...(data.autoSummarize !== undefined && { autoSummarize: data.autoSummarize }),
         ...(data.language !== undefined && { language: data.language }),
         ...(data.briefingEnabled !== undefined && { briefingEnabled: data.briefingEnabled }),

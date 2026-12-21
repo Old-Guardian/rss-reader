@@ -1,0 +1,1074 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  Loader2,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Server,
+  Trash2,
+  Wrench,
+  Zap,
+} from "lucide-react";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { availableEfforts, type EffortLevel } from "@/lib/ai/effort";
+import { Note, PasswordInput, Select, SettingsCard, StatusBadge } from "./primitives";
+import {
+  effortLabel,
+  formatContext,
+  KIND_META,
+  type ModelDTO,
+  type ProviderDTO,
+  type ProviderKind,
+  type ReasoningStyle,
+} from "./ai-types";
+
+export function AiProvidersSection({
+  providers,
+  onChanged,
+}: {
+  providers: ProviderDTO[];
+  onChanged: () => Promise<void>;
+}) {
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editing, setEditing] = useState<ProviderDTO | null>(null);
+  const [managing, setManaging] = useState<ProviderDTO | null>(null);
+  const [deleting, setDeleting] = useState<ProviderDTO | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<
+    Record<string, { ok: boolean; text: string; detail?: string }>
+  >({});
+
+  // Keep the managing dialog pointed at the latest provider snapshot after reloads
+  const activeManaging = managing
+    ? providers.find((p) => p.id === managing.id) ?? null
+    : null;
+
+  async function runTest(provider: ProviderDTO) {
+    setTestingId(provider.id);
+    setTestResults((prev) => {
+      const next = { ...prev };
+      delete next[provider.id];
+      return next;
+    });
+    try {
+      const res = await fetch(`/api/ai/providers/${provider.id}/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ modelId: provider.models[0]?.modelId }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok && d.data) {
+        setTestResults((prev) => ({
+          ...prev,
+          [provider.id]: {
+            ok: true,
+            text: `${d.data.model} answered in ${d.data.responseTime} ms`,
+            detail: d.data.responsePreview,
+          },
+        }));
+      } else {
+        setTestResults((prev) => ({
+          ...prev,
+          [provider.id]: {
+            ok: false,
+            text: d.error || "Connection test failed",
+          },
+        }));
+      }
+    } catch {
+      setTestResults((prev) => ({
+        ...prev,
+        [provider.id]: { ok: false, text: "Couldn't reach the server" },
+      }));
+    } finally {
+      setTestingId(null);
+    }
+  }
+
+  async function confirmDelete() {
+    if (!deleting) return;
+    setDeleteBusy(true);
+    try {
+      const res = await fetch(`/api/ai/providers/${deleting.id}`, {
+        method: "DELETE",
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        toast.success(`Removed ${deleting.name}`);
+        setDeleting(null);
+        await onChanged();
+      } else {
+        toast.error(d.error || "Couldn't remove provider");
+      }
+    } catch {
+      toast.error("Couldn't remove provider");
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <SettingsCard
+        title="Providers"
+        description="Connect one or more AI providers and enable the models you want to use."
+        action={
+          <Button
+            size="sm"
+            onClick={() => {
+              setEditing(null);
+              setEditorOpen(true);
+            }}
+          >
+            <Plus aria-hidden />
+            Add provider
+          </Button>
+        }
+      >
+        {providers.length === 0 ? (
+          <div className="py-8 text-center">
+            <p className="text-sm text-muted-foreground">
+              No providers configured yet. Add an OpenAI, Anthropic, or OpenAI-compatible provider to get started.
+            </p>
+          </div>
+        ) : (
+          providers.map((provider) => {
+            const isServer = provider.source === "server";
+            const test = testResults[provider.id];
+            const kindLabel = KIND_META[provider.kind]?.label ?? provider.kind;
+            return (
+              <div key={provider.id} className="space-y-3 py-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-foreground">
+                        {provider.name}
+                      </span>
+                      <StatusBadge tone="neutral">{kindLabel}</StatusBadge>
+                      {isServer && (
+                        <StatusBadge tone={provider.serverConfigured ? "info" : "warning"}>
+                          <Server size={11} aria-hidden />
+                          {provider.serverConfigured
+                            ? "Server default"
+                            : "Not configured on server"}
+                        </StatusBadge>
+                      )}
+                      {!isServer && provider.apiKeyMask && (
+                        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                          {provider.apiKeyMask}
+                        </code>
+                      )}
+                    </div>
+                    <p className="text-[12px] text-muted-foreground">
+                      {provider.baseUrl
+                        ? provider.baseUrl
+                        : isServer
+                          ? "Managed via server environment / instance settings"
+                          : KIND_META[provider.kind]?.defaultUrl || "Default endpoint"}
+                      {" · "}
+                      {provider.models.length}{" "}
+                      {provider.models.length === 1 ? "model" : "models"} enabled
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setManaging(provider)}
+                    >
+                      <Cpu aria-hidden />
+                      Models
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => runTest(provider)}
+                      disabled={
+                        testingId === provider.id ||
+                        provider.models.length === 0 ||
+                        (isServer && !provider.serverConfigured)
+                      }
+                    >
+                      {testingId === provider.id ? (
+                        <Loader2 className="animate-spin" aria-hidden />
+                      ) : (
+                        <Zap aria-hidden />
+                      )}
+                      Test
+                    </Button>
+                    {!isServer && (
+                      <>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={`Edit ${provider.name}`}
+                          onClick={() => {
+                            setEditing(provider);
+                            setEditorOpen(true);
+                          }}
+                        >
+                          <Pencil aria-hidden />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          aria-label={`Delete ${provider.name}`}
+                          onClick={() => setDeleting(provider)}
+                        >
+                          <Trash2 aria-hidden />
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {provider.models.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {provider.models.map((m) => (
+                      <span
+                        key={m.id}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground"
+                      >
+                        {m.displayName || m.modelId}
+                        {m.contextLength ? (
+                          <span className="text-muted-foreground">
+                            {formatContext(m.contextLength)}
+                          </span>
+                        ) : (
+                          <span className="text-amber-600 dark:text-amber-400">
+                            no ctx
+                          </span>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {test && (
+                  <Note tone={test.ok ? "success" : "danger"}>
+                    <span className="flex items-center gap-2 font-medium">
+                      {test.ok ? (
+                        <CheckCircle2 size={14} aria-hidden />
+                      ) : (
+                        <AlertTriangle size={14} aria-hidden />
+                      )}
+                      {test.text}
+                    </span>
+                    {test.detail && (
+                      <span className="mt-1 block opacity-80">“{test.detail}”</span>
+                    )}
+                  </Note>
+                )}
+              </div>
+            );
+          })
+        )}
+      </SettingsCard>
+
+      <ProviderEditorDialog
+        open={editorOpen}
+        provider={editing}
+        onOpenChange={setEditorOpen}
+        onSaved={async () => {
+          setEditorOpen(false);
+          await onChanged();
+        }}
+      />
+
+      {activeManaging && (
+        <ManageModelsDialog
+          provider={activeManaging}
+          onClose={() => setManaging(null)}
+          onChanged={onChanged}
+        />
+      )}
+
+      <ConfirmDialog
+        open={Boolean(deleting)}
+        title="Remove provider"
+        description={
+          deleting
+            ? `Remove "${deleting.name}" and its ${deleting.models.length} enabled model(s)? Any tasks assigned to those models will fall back to your remaining defaults.`
+            : ""
+        }
+        confirmLabel="Remove"
+        variant="danger"
+        loading={deleteBusy}
+        onCancel={() => setDeleting(null)}
+        onConfirm={confirmDelete}
+      />
+    </>
+  );
+}
+
+function ProviderEditorDialog({
+  open,
+  provider,
+  onOpenChange,
+  onSaved,
+}: {
+  open: boolean;
+  provider: ProviderDTO | null;
+  onOpenChange: (open: boolean) => void;
+  onSaved: () => Promise<void>;
+}) {
+  const [kind, setKind] = useState<ProviderKind>("openai");
+  const [name, setName] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [clearKey, setClearKey] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setApiKey("");
+    setClearKey(false);
+    if (provider) {
+      setKind(provider.kind);
+      setName(provider.name);
+      setBaseUrl(provider.baseUrl ?? "");
+    } else {
+      setKind("openai");
+      setName("OpenAI");
+      setBaseUrl(KIND_META.openai.defaultUrl);
+    }
+  }, [open, provider]);
+
+  function handleKindChange(next: ProviderKind) {
+    const prevMeta = KIND_META[kind];
+    const nextMeta = KIND_META[next];
+    setKind(next);
+    if (!provider) {
+      if (!name.trim() || name === prevMeta.label) setName(nextMeta.label);
+      if (!baseUrl.trim() || baseUrl === prevMeta.defaultUrl) {
+        setBaseUrl(nextMeta.defaultUrl);
+      }
+    }
+  }
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+
+    const meta = KIND_META[kind];
+    if (!name.trim()) {
+      setError("Name is required");
+      return;
+    }
+    if (meta.requiresUrl && !baseUrl.trim()) {
+      setError("Base URL is required for OpenAI-compatible providers");
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const payload: Record<string, unknown> = {
+        name: name.trim(),
+        baseUrl: baseUrl.trim() || null,
+      };
+      if (!provider) {
+        payload.kind = kind;
+        if (apiKey.trim()) payload.apiKey = apiKey.trim();
+      } else if (clearKey) {
+        payload.apiKey = null;
+      } else if (apiKey.trim()) {
+        payload.apiKey = apiKey.trim();
+      }
+
+      const res = await fetch(
+        provider ? `/api/ai/providers/${provider.id}` : "/api/ai/providers",
+        {
+          method: provider ? "PATCH" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(d.error || "Couldn't save provider");
+        return;
+      }
+      toast.success(provider ? "Provider updated" : "Provider added");
+      await onSaved();
+    } catch {
+      setError("Couldn't reach the server");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const meta = KIND_META[kind];
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{provider ? "Edit provider" : "Add provider"}</DialogTitle>
+          <DialogDescription>
+            API keys are encrypted at rest and never returned in full.
+          </DialogDescription>
+        </DialogHeader>
+
+        <form onSubmit={submit} className="space-y-4">
+          {!provider && (
+            <div className="space-y-1.5">
+              <label htmlFor="prov-kind" className="text-sm font-medium">
+                Type
+              </label>
+              <Select
+                id="prov-kind"
+                value={kind}
+                onChange={(e) => handleKindChange(e.target.value as ProviderKind)}
+              >
+                <option value="openai">OpenAI (Responses API)</option>
+                <option value="anthropic">Anthropic (native)</option>
+                <option value="openai-compatible">OpenAI compatible</option>
+              </Select>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <label htmlFor="prov-name" className="text-sm font-medium">
+              Name
+            </label>
+            <Input
+              id="prov-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={meta.label}
+              maxLength={80}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="prov-url" className="text-sm font-medium">
+              Base URL{" "}
+              {!meta.requiresUrl && (
+                <span className="font-normal text-muted-foreground">(optional)</span>
+              )}
+            </label>
+            <Input
+              id="prov-url"
+              type="url"
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder={meta.urlPlaceholder}
+              spellCheck={false}
+              className="font-mono text-[13px]"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="prov-key" className="text-sm font-medium">
+              API key{" "}
+              <span className="font-normal text-muted-foreground">
+                {provider?.hasApiKey && !clearKey
+                  ? "(leave blank to keep current)"
+                  : "(optional for keyless endpoints)"}
+              </span>
+            </label>
+            <PasswordInput
+              id="prov-key"
+              value={apiKey}
+              disabled={clearKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              placeholder={provider?.apiKeyMask || "sk-…"}
+              autoComplete="off"
+              spellCheck={false}
+            />
+            {provider?.hasApiKey && (
+              <button
+                type="button"
+                onClick={() => {
+                  setClearKey((v) => !v);
+                  setApiKey("");
+                }}
+                className="text-xs text-muted-foreground underline hover:text-foreground"
+              >
+                {clearKey ? "Keep existing key" : "Remove saved key"}
+              </button>
+            )}
+          </div>
+
+          {error && <Note tone="danger">{error}</Note>}
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => onOpenChange(false)}
+              disabled={saving}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={saving}>
+              {saving && <Loader2 className="animate-spin" aria-hidden />}
+              {provider ? "Save changes" : "Add provider"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ManageModelsDialog({
+  provider,
+  onClose,
+  onChanged,
+}: {
+  provider: ProviderDTO;
+  onClose: () => void;
+  onChanged: () => Promise<void>;
+}) {
+  const [available, setAvailable] = useState<string[]>([]);
+  const [loadingList, setLoadingList] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [manualId, setManualId] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [editingModel, setEditingModel] = useState<ModelDTO | null>(null);
+
+  const enabledByModelId = new Map(provider.models.map((m) => [m.modelId, m]));
+
+  const loadAvailable = useCallback(async () => {
+    setLoadingList(true);
+    setListError(null);
+    try {
+      const res = await fetch(`/api/ai/providers/${provider.id}/available-models`);
+      const d = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(d.data?.models)) {
+        setAvailable(d.data.models);
+      } else {
+        setListError(d.error || "Couldn't load available models");
+      }
+    } catch {
+      setListError("Couldn't reach the provider");
+    } finally {
+      setLoadingList(false);
+    }
+  }, [provider.id]);
+
+  useEffect(() => {
+    loadAvailable();
+  }, [loadAvailable]);
+
+  async function enableModel(modelId: string) {
+    const trimmed = modelId.trim();
+    if (!trimmed) return;
+    setBusyId(trimmed);
+    try {
+      const res = await fetch(`/api/ai/providers/${provider.id}/models`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ modelId: trimmed }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error || "Couldn't enable model");
+        return;
+      }
+      setManualId("");
+      await onChanged();
+      if (!d.data?.matchedCatalog || !d.data?.contextLength) {
+        toast.warning(`Enabled ${trimmed} — set its context length manually`);
+        setEditingModel(d.data as ModelDTO);
+      } else {
+        toast.success(`Enabled ${trimmed}`);
+      }
+    } catch {
+      toast.error("Couldn't enable model");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function disableModel(model: ModelDTO) {
+    setBusyId(model.modelId);
+    try {
+      const res = await fetch(`/api/ai/models/${model.id}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        toast.error(d.error || "Couldn't remove model");
+        return;
+      }
+      if (editingModel?.id === model.id) setEditingModel(null);
+      await onChanged();
+      toast.success(`Disabled ${model.modelId}`);
+    } catch {
+      toast.error("Couldn't remove model");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const query = search.trim().toLowerCase();
+  const filteredAvailable = query
+    ? available.filter((id) => id.toLowerCase().includes(query))
+    : available;
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Manage models — {provider.name}</DialogTitle>
+          <DialogDescription>
+            Capabilities are pulled from the models.dev catalog and can be overridden per model.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-5">
+          {/* Enabled models */}
+          <div className="space-y-2">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Enabled ({provider.models.length})
+            </h4>
+            {provider.models.length === 0 ? (
+              <p className="text-[13px] text-muted-foreground">
+                No models enabled yet. Pick one below or add a model ID manually.
+              </p>
+            ) : (
+              <ul className="divide-y divide-border rounded-lg border border-border">
+                {provider.models.map((m) => {
+                  const isEditing = editingModel?.id === m.id;
+                  return (
+                    <li key={m.id} className="p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-[13px] font-medium text-foreground">
+                              {m.displayName || m.modelId}
+                            </span>
+                            {m.displayName && (
+                              <span className="font-mono text-[11px] text-muted-foreground">
+                                {m.modelId}
+                              </span>
+                            )}
+                            <StatusBadge
+                              tone={m.capabilitySource === "manual" ? "warning" : "neutral"}
+                            >
+                              {m.capabilitySource}
+                            </StatusBadge>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted-foreground">
+                            <span
+                              className={
+                                !m.contextLength ? "font-medium text-amber-600 dark:text-amber-400" : undefined
+                              }
+                            >
+                              Context: {m.contextLength ? formatContext(m.contextLength) : "Required"}
+                            </span>
+                            <span>Max out: {formatContext(m.maxOutput)}</span>
+                            <span>Reasoning: {m.reasoningStyle || "none"}</span>
+                            {m.supportsTools && (
+                              <span className="inline-flex items-center gap-1">
+                                <Wrench size={11} aria-hidden /> Tools
+                              </span>
+                            )}
+                            {m.reasoningStyle && (
+                              <span>
+                                Default: {effortLabel(m.defaultEffort as EffortLevel, m.reasoningStyle)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            onClick={() => setEditingModel(isEditing ? null : m)}
+                          >
+                            {isEditing ? "Close" : "Edit"}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`Disable ${m.modelId}`}
+                            disabled={busyId === m.modelId}
+                            onClick={() => disableModel(m)}
+                          >
+                            <Trash2 aria-hidden />
+                          </Button>
+                        </div>
+                      </div>
+                      {isEditing && (
+                        <ModelCapabilityEditor
+                          model={m}
+                          onSaved={async () => {
+                            setEditingModel(null);
+                            await onChanged();
+                          }}
+                          onCancel={() => setEditingModel(null)}
+                        />
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          {/* Add manually */}
+          <div className="space-y-2">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Add by model ID
+            </h4>
+            <form
+              className="flex gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                enableModel(manualId);
+              }}
+            >
+              <Input
+                value={manualId}
+                onChange={(e) => setManualId(e.target.value)}
+                placeholder="e.g. gpt-4o-mini or llama3.2"
+                className="font-mono text-[13px]"
+                spellCheck={false}
+              />
+              <Button
+                type="submit"
+                variant="outline"
+                disabled={!manualId.trim() || busyId === manualId.trim()}
+              >
+                {busyId === manualId.trim() ? (
+                  <Loader2 className="animate-spin" aria-hidden />
+                ) : (
+                  <Plus aria-hidden />
+                )}
+                Add
+              </Button>
+            </form>
+          </div>
+
+          {/* Available models from provider */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                From provider ({available.length})
+              </h4>
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={loadAvailable}
+                disabled={loadingList}
+              >
+                {loadingList ? (
+                  <Loader2 className="animate-spin" aria-hidden />
+                ) : (
+                  <RefreshCw aria-hidden />
+                )}
+                Reload
+              </Button>
+            </div>
+
+            {listError && <Note tone="warning">{listError}</Note>}
+
+            <div className="relative">
+              <Search
+                size={14}
+                className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground"
+                aria-hidden
+              />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search models…"
+                className="pl-9 text-[13px]"
+              />
+            </div>
+
+            <div className="max-h-56 overflow-y-auto rounded-lg border border-border">
+              {loadingList && available.length === 0 ? (
+                <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
+                  <Loader2 className="animate-spin" size={14} aria-hidden />
+                  Loading models…
+                </div>
+              ) : filteredAvailable.length === 0 ? (
+                <p className="py-6 text-center text-[13px] text-muted-foreground">
+                  {available.length === 0 ? "No models returned by provider." : "No matches."}
+                </p>
+              ) : (
+                <ul className="divide-y divide-border">
+                  {filteredAvailable.slice(0, 200).map((modelId) => {
+                    const enabled = enabledByModelId.get(modelId);
+                    const busy = busyId === modelId;
+                    return (
+                      <li
+                        key={modelId}
+                        className="flex items-center gap-3 px-3 py-2 text-[13px] hover:bg-muted/40"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(enabled)}
+                          disabled={busy}
+                          onChange={() =>
+                            enabled ? disableModel(enabled) : enableModel(modelId)
+                          }
+                          className="h-4 w-4 rounded border-input accent-primary"
+                        />
+                        <span className="min-w-0 flex-1 truncate font-mono">
+                          {modelId}
+                        </span>
+                        {busy && <Loader2 className="animate-spin" size={13} aria-hidden />}
+                      </li>
+                    );
+                  })}
+                  {filteredAvailable.length > 200 && (
+                    <li className="px-3 py-2 text-center text-[12px] text-muted-foreground">
+                      Showing first 200 matches — refine your search.
+                    </li>
+                  )}
+                </ul>
+              )}
+            </div>
+          </div>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ModelCapabilityEditor({
+  model,
+  onSaved,
+  onCancel,
+}: {
+  model: ModelDTO;
+  onSaved: () => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [displayName, setDisplayName] = useState(model.displayName ?? "");
+  const [contextLength, setContextLength] = useState(
+    model.contextLength ? String(model.contextLength) : ""
+  );
+  const [maxOutput, setMaxOutput] = useState(
+    model.maxOutput ? String(model.maxOutput) : ""
+  );
+  const [reasoningStyle, setReasoningStyle] = useState<string>(
+    model.reasoningStyle ?? ""
+  );
+  const [effortValuesText, setEffortValuesText] = useState(
+    model.effortValues.join(", ")
+  );
+  const [supportsTools, setSupportsTools] = useState(model.supportsTools);
+  const [defaultEffort, setDefaultEffort] = useState<EffortLevel>(
+    (model.defaultEffort as EffortLevel) || "medium"
+  );
+  const [saving, setSaving] = useState(false);
+  const [resetting, setResetting] = useState(false);
+
+  const previewEfforts = availableEfforts({
+    reasoningStyle: (reasoningStyle || null) as ReasoningStyle,
+    effortValues: effortValuesText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    maxOutput: maxOutput ? parseInt(maxOutput, 10) || null : null,
+  });
+
+  async function save() {
+    setSaving(true);
+    try {
+      const ctx = contextLength.trim() ? parseInt(contextLength.trim(), 10) : null;
+      const out = maxOutput.trim() ? parseInt(maxOutput.trim(), 10) : null;
+      const effortValues = effortValuesText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const res = await fetch(`/api/ai/models/${model.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          displayName: displayName.trim() || null,
+          contextLength: Number.isFinite(ctx) && (ctx ?? 0) > 0 ? ctx : null,
+          maxOutput: Number.isFinite(out) && (out ?? 0) > 0 ? out : null,
+          reasoningStyle: (reasoningStyle || null) as ReasoningStyle,
+          effortValues,
+          supportsTools,
+          defaultEffort,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error || "Couldn't save model settings");
+        return;
+      }
+      toast.success("Model updated");
+      await onSaved();
+    } catch {
+      toast.error("Couldn't save model settings");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function resetFromCatalog() {
+    setResetting(true);
+    try {
+      const res = await fetch(`/api/ai/models/${model.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ resetFromCatalog: true }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error || "Not found in catalog");
+        return;
+      }
+      toast.success("Reset capabilities from catalog");
+      await onSaved();
+    } catch {
+      toast.error("Couldn't reset from catalog");
+    } finally {
+      setResetting(false);
+    }
+  }
+
+  return (
+    <div className="mt-3 space-y-3 rounded-lg border border-border bg-muted/30 p-3">
+      <div className="grid gap-3 sm:grid-cols-2">
+        <div className="space-y-1">
+          <label className="text-xs font-medium text-muted-foreground">
+            Display name (optional)
+          </label>
+          <Input
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            placeholder={model.modelId}
+          />
+        </div>
+        <div className="flex items-end justify-between pb-1.5">
+          <span className="text-xs font-medium text-muted-foreground">
+            Supports tools
+          </span>
+          <Switch
+            checked={supportsTools}
+            onCheckedChange={(v) => setSupportsTools(Boolean(v))}
+          />
+        </div>
+        <div className="space-y-1">
+          <label className="text-xs font-medium text-muted-foreground">
+            Context length (tokens)
+          </label>
+          <Input
+            type="number"
+            min={1}
+            value={contextLength}
+            onChange={(e) => setContextLength(e.target.value)}
+            placeholder="e.g. 128000"
+          />
+        </div>
+        <div className="space-y-1">
+          <label className="text-xs font-medium text-muted-foreground">
+            Max output (tokens)
+          </label>
+          <Input
+            type="number"
+            min={1}
+            value={maxOutput}
+            onChange={(e) => setMaxOutput(e.target.value)}
+            placeholder="e.g. 16384"
+          />
+        </div>
+        <div className="space-y-1">
+          <label className="text-xs font-medium text-muted-foreground">
+            Reasoning style
+          </label>
+          <Select
+            value={reasoningStyle}
+            onChange={(e) => setReasoningStyle(e.target.value)}
+          >
+            <option value="">None</option>
+            <option value="effort">Effort levels</option>
+            <option value="budget">Token budget</option>
+            <option value="toggle">Toggle (Off / On)</option>
+          </Select>
+        </div>
+        {reasoningStyle === "effort" && (
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-muted-foreground">
+              Supported effort values
+            </label>
+            <Input
+              value={effortValuesText}
+              onChange={(e) => setEffortValuesText(e.target.value)}
+              placeholder="none, low, medium, high"
+              className="font-mono text-[12px]"
+            />
+          </div>
+        )}
+        {previewEfforts.length > 0 && (
+          <div className="space-y-1">
+            <label className="text-xs font-medium text-muted-foreground">
+              Default effort
+            </label>
+            <Select
+              value={previewEfforts.includes(defaultEffort) ? defaultEffort : previewEfforts[0]}
+              onChange={(e) => setDefaultEffort(e.target.value as EffortLevel)}
+            >
+              {previewEfforts.map((eff) => (
+                <option key={eff} value={eff}>
+                  {effortLabel(eff, (reasoningStyle || null) as ReasoningStyle)}
+                </option>
+              ))}
+            </Select>
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={resetFromCatalog}
+          disabled={resetting}
+        >
+          {resetting ? (
+            <Loader2 className="animate-spin" aria-hidden />
+          ) : (
+            <RotateCcw aria-hidden />
+          )}
+          Reset from catalog
+        </Button>
+        <div className="flex gap-2">
+          <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button type="button" size="sm" onClick={save} disabled={saving}>
+            {saving && <Loader2 className="animate-spin" aria-hidden />}
+            Save
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
