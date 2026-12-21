@@ -32,6 +32,9 @@ model User {
   highlights        Highlight[]
   savedSearches     SavedSearch[]
   pushSubscriptions PushSubscription[]
+  aiProviders       AIProvider[]
+  aiTaskSettings    AITaskSetting[]
+  conversations     Conversation[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -125,6 +128,7 @@ model Article {
   readArticles ReadArticle[]
   tags         ArticleTag[]
   highlights   Highlight[]
+  conversationContextItems ConversationContextItem[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -225,6 +229,7 @@ model AISettings {
   briefingTimezone   String   @default("Europe/Istanbul")
   briefingHours      Int      @default(24)
   briefingCategories String[] @default([])
+  registryMigratedAt DateTime?
 
   userId String @unique
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -378,5 +383,115 @@ model ArticleTag {
 
   @@id([articleId, tagId])
   @@index([tagId])
+  @@index([articleId])
+}
+
+model AIProvider {
+  id      String  @id @default(cuid())
+  userId  String
+  name    String
+  kind    String  // "openai" | "anthropic" | "openai-compatible"
+  source  String  @default("user") // "user" | "server"
+  baseUrl String?
+  apiKey  String? @db.Text // AES-256-GCM encrypted, same scheme as settings.ts
+
+  user   User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  models AIModel[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+}
+
+model AIModel {
+  id               String   @id @default(cuid())
+  providerId       String
+  modelId          String   // provider-side model ID
+  displayName      String?
+  contextLength    Int?
+  maxOutput        Int?
+  reasoningStyle   String?  // null | "effort" | "budget" | "toggle"
+  effortValues     String[] @default([])
+  supportsTools    Boolean  @default(false)
+  capabilitySource String   @default("catalog") // "catalog" | "manual"
+  defaultEffort    String   @default("medium") // "off" | "low" | "medium" | "high"
+
+  provider             AIProvider            @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  taskSettings         AITaskSetting[]
+  conversationMessages ConversationMessage[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([providerId, modelId])
+}
+
+model AITaskSetting {
+  id      String  @id @default(cuid())
+  userId  String
+  task    String  // "chat" | "summary" | "translation" | "briefing" | "suggestions"
+  modelId String? // AIModel.id, set null on model delete (falls back to chat default)
+  effort  String? // null = use model's defaultEffort
+
+  user  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  model AIModel? @relation(fields: [modelId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, task])
+}
+
+model Conversation {
+  id            String   @id // client-generated (useChat id), ownership verified server-side
+  userId        String
+  title         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  lastMessageAt DateTime @default(now())
+
+  user         User                      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages     ConversationMessage[]
+  contextItems ConversationContextItem[]
+
+  @@index([userId, lastMessageAt])
+}
+
+model ConversationMessage {
+  id              String   @id
+  conversationId  String
+  seq             Int
+  role            String   // "user" | "assistant"
+  parts           Json     // AI SDK UIMessage parts
+  status          String   @default("complete") // "streaming" | "complete" | "stopped" | "error"
+  error           String?
+  modelId         String?  // AIModel.id, set null on model delete
+  modelLabel      String?  // "<provider name> / <model ID>" snapshot for display
+  effort          String?
+  inputTokens     Int?
+  outputTokens    Int?
+  reasoningTokens Int?
+  omittedTurns    Int      @default(0)
+  createdAt       DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  model        AIModel?     @relation(fields: [modelId], references: [id], onDelete: SetNull)
+
+  @@unique([conversationId, seq])
+}
+
+model ConversationContextItem {
+  id             String   @id @default(cuid())
+  conversationId String
+  kind           String   // P1: "article"
+  articleId      String?  // onDelete: SetNull (ADR 0002)
+  title          String
+  url            String?
+  sourceName     String?
+  content        String   @db.Text
+  createdAt      DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  article      Article?     @relation(fields: [articleId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId])
   @@index([articleId])
 }
