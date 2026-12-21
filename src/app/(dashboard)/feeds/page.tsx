@@ -45,6 +45,7 @@ const SHORTCUTS = [
   { key: "m", desc: "Toggle read / unread" },
   { key: "t", desc: "Translate article" },
   { key: "s", desc: "AI summarize" },
+  { key: "i", desc: "Toggle AI assistant" },
   { key: "r", desc: "Refresh feeds" },
   { key: "A", desc: "Mark all read in current view" },
   { key: "n", desc: "Next page" },

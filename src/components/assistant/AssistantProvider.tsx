@@ -1,0 +1,248 @@
+"use client";
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
+import { useKeyboardShortcuts } from "@/lib/hooks/useKeyboardShortcuts";
+import {
+  DEFAULT_SIDEBAR_WIDTH,
+  MAX_SIDEBAR_WIDTH,
+  MIN_SIDEBAR_WIDTH,
+  type CurrentArticleInfo,
+} from "./types";
+
+const STORAGE_OPEN_KEY = "assistant:open";
+const STORAGE_WIDTH_KEY = "assistant:width";
+const prefListeners = new Set<() => void>();
+
+function subscribePrefs(listener: () => void) {
+  prefListeners.add(listener);
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === STORAGE_OPEN_KEY || e.key === STORAGE_WIDTH_KEY) listener();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    prefListeners.delete(listener);
+    window.removeEventListener("storage", onStorage);
+  };
+}
+
+function notifyPrefs() {
+  for (const listener of prefListeners) listener();
+}
+
+function readOpenSnapshot(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function readWidthSnapshot(): number {
+  try {
+    const raw = localStorage.getItem(STORAGE_WIDTH_KEY);
+    return raw ? clampWidth(parseInt(raw, 10)) : DEFAULT_SIDEBAR_WIDTH;
+  } catch {
+    return DEFAULT_SIDEBAR_WIDTH;
+  }
+}
+
+function makeId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `conv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function clampWidth(w: number): number {
+  if (!Number.isFinite(w)) return DEFAULT_SIDEBAR_WIDTH;
+  return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(w)));
+}
+
+export interface AssistantContextValue {
+  open: boolean;
+  setOpen: (next: boolean) => void;
+  toggle: () => void;
+  width: number;
+  setWidth: (next: number) => void;
+  view: "chat" | "history";
+  setView: (next: "chat" | "history") => void;
+  currentArticle: CurrentArticleInfo | null;
+  setCurrentArticle: (article: CurrentArticleInfo | null) => void;
+  activeConversationId: string;
+  conversationKey: number;
+  isNewConversation: boolean;
+  pendingAttachments: CurrentArticleInfo[];
+  attachPending: (article: CurrentArticleInfo) => void;
+  removePending: (articleId: string) => void;
+  clearPending: () => void;
+  startNewConversation: (attachCurrent?: boolean) => void;
+  openConversation: (id: string) => void;
+  openWithCurrentArticle: (article?: CurrentArticleInfo) => void;
+  markConversationCreated: () => void;
+}
+
+const AssistantContext = createContext<AssistantContextValue | null>(null);
+
+export function AssistantProvider({ children }: { children: ReactNode }) {
+  const open = useSyncExternalStore(subscribePrefs, readOpenSnapshot, () => false);
+  const width = useSyncExternalStore(
+    subscribePrefs,
+    readWidthSnapshot,
+    () => DEFAULT_SIDEBAR_WIDTH
+  );
+  const [view, setView] = useState<"chat" | "history">("chat");
+  const [currentArticle, setCurrentArticle] = useState<CurrentArticleInfo | null>(null);
+  const [activeConversationId, setActiveConversationId] = useState<string>(() => makeId());
+  const [conversationKey, setConversationKey] = useState(0);
+  const [isNewConversation, setIsNewConversation] = useState(true);
+  const [pendingAttachments, setPendingAttachments] = useState<CurrentArticleInfo[]>([]);
+
+  const setOpen = useCallback((next: boolean) => {
+    try {
+      localStorage.setItem(STORAGE_OPEN_KEY, next ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+    notifyPrefs();
+  }, []);
+
+  const setWidth = useCallback((next: number) => {
+    const clamped = clampWidth(next);
+    try {
+      localStorage.setItem(STORAGE_WIDTH_KEY, String(clamped));
+    } catch {
+      /* ignore */
+    }
+    notifyPrefs();
+  }, []);
+
+  const toggle = useCallback(() => {
+    setOpen(!readOpenSnapshot());
+  }, [setOpen]);
+
+  const attachPending = useCallback((article: CurrentArticleInfo) => {
+    setPendingAttachments((prev) =>
+      prev.some((a) => a.id === article.id) ? prev : [...prev, article]
+    );
+  }, []);
+
+  const removePending = useCallback((articleId: string) => {
+    setPendingAttachments((prev) => prev.filter((a) => a.id !== articleId));
+  }, []);
+
+  const clearPending = useCallback(() => {
+    setPendingAttachments([]);
+  }, []);
+
+  const startNewConversation = useCallback(
+    (attachCurrent = true) => {
+      setActiveConversationId(makeId());
+      setIsNewConversation(true);
+      setConversationKey((k) => k + 1);
+      setView("chat");
+      setPendingAttachments(attachCurrent && currentArticle ? [currentArticle] : []);
+    },
+    [currentArticle]
+  );
+
+  const openConversation = useCallback((id: string) => {
+    setActiveConversationId(id);
+    setIsNewConversation(false);
+    setConversationKey((k) => k + 1);
+    setPendingAttachments([]);
+    setView("chat");
+    setOpen(true);
+  }, [setOpen]);
+
+  const openWithCurrentArticle = useCallback(
+    (article?: CurrentArticleInfo) => {
+      const target = article ?? currentArticle;
+      if (target) setCurrentArticle(target);
+      setView("chat");
+      setOpen(true);
+      if (isNewConversation) {
+        if (target) {
+          setPendingAttachments((prev) =>
+            prev.some((a) => a.id === target.id) ? prev : [...prev, target]
+          );
+        }
+      }
+    },
+    [currentArticle, isNewConversation, setOpen]
+  );
+
+  const markConversationCreated = useCallback(() => {
+    setIsNewConversation(false);
+  }, []);
+
+  // Global shortcut: `i` toggles the assistant sidebar (I13)
+  const shortcutMap = useMemo(() => ({ i: toggle }), [toggle]);
+  useKeyboardShortcuts(shortcutMap);
+
+  const value = useMemo<AssistantContextValue>(
+    () => ({
+      open,
+      setOpen,
+      toggle,
+      width,
+      setWidth,
+      view,
+      setView,
+      currentArticle,
+      setCurrentArticle,
+      activeConversationId,
+      conversationKey,
+      isNewConversation,
+      pendingAttachments,
+      attachPending,
+      removePending,
+      clearPending,
+      startNewConversation,
+      openConversation,
+      openWithCurrentArticle,
+      markConversationCreated,
+    }),
+    [
+      open,
+      setOpen,
+      toggle,
+      width,
+      setWidth,
+      view,
+      currentArticle,
+      activeConversationId,
+      conversationKey,
+      isNewConversation,
+      pendingAttachments,
+      attachPending,
+      removePending,
+      clearPending,
+      startNewConversation,
+      openConversation,
+      openWithCurrentArticle,
+      markConversationCreated,
+    ]
+  );
+
+  return (
+    <AssistantContext.Provider value={value}>
+      {children}
+    </AssistantContext.Provider>
+  );
+}
+
+export function useAssistant(): AssistantContextValue {
+  const ctx = useContext(AssistantContext);
+  if (!ctx) {
+    throw new Error("useAssistant must be used within an AssistantProvider");
+  }
+  return ctx;
+}

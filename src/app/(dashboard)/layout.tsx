@@ -6,6 +6,8 @@ import { usePathname, useSearchParams } from "next/navigation";
 import { Library, Menu, Rss, Sparkles } from "lucide-react";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { CommandPalette } from "@/components/layout/CommandPalette";
+import { AssistantProvider } from "@/components/assistant/AssistantProvider";
+import { AssistantSidebar } from "@/components/assistant/AssistantSidebar";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 import { Suspense } from "react";
@@ -18,28 +20,32 @@ export default function DashboardLayout({
   const [sheetOpen, setSheetOpen] = useState(false);
 
   return (
-    <div className="flex h-dvh overflow-hidden">
-      <aside className="hidden md:flex md:flex-col">
-        <Sidebar />
-      </aside>
+    <AssistantProvider>
+      <div className="flex h-dvh overflow-hidden">
+        <aside className="hidden md:flex md:flex-col">
+          <Sidebar />
+        </aside>
 
-      {/* Mobile: the full sidebar (categories, tags, searches) lives in a sheet
-          opened from the tab bar's "Menu" tab. */}
-      <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
-        <SheetContent className="w-[280px] p-0 sm:max-w-[280px]" side="left" showCloseButton={false}>
-          <Sidebar onNavigate={() => setSheetOpen(false)} />
-        </SheetContent>
-      </Sheet>
+        {/* Mobile: the full sidebar (categories, tags, searches) lives in a sheet
+            opened from the tab bar's "Menu" tab. */}
+        <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
+          <SheetContent className="w-[280px] p-0 sm:max-w-[280px]" side="left" showCloseButton={false}>
+            <Sidebar onNavigate={() => setSheetOpen(false)} />
+          </SheetContent>
+        </Sheet>
 
-      <main className="relative flex flex-1 flex-col overflow-hidden pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0">
-        {children}
-      </main>
+        <main className="relative flex flex-1 flex-col overflow-hidden pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0">
+          {children}
+        </main>
 
-      <Suspense fallback={null}>
-        <MobileTabBar onMenu={() => setSheetOpen(true)} />
-      </Suspense>
-      <CommandPalette />
-    </div>
+        <AssistantSidebar />
+
+        <Suspense fallback={null}>
+          <MobileTabBar onMenu={() => setSheetOpen(true)} />
+        </Suspense>
+        <CommandPalette />
+      </div>
+    </AssistantProvider>
   );
 }
 

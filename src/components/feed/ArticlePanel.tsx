@@ -28,7 +28,6 @@ import {
   FileText,
   ClipboardCheck,
   MessageSquare,
-  ArrowUp,
   Volume2,
   Pause,
   Play,
@@ -43,6 +42,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { isSafeUrl } from "@/lib/utils/url-validator";
 import { sanitizeArticleHtml } from "@/lib/article-html";
+import { useAssistant } from "@/components/assistant/AssistantProvider";
 import { toast } from "sonner";
 
 const TRANSLATE_LANGUAGES = [
@@ -204,11 +204,9 @@ export const ArticlePanel = memo(function ArticlePanel({
   const [zoomImage, setZoomImage] = useState<string | null>(null);
   const [readerMode, setReaderMode] = useState(false);
   const [fontSize, setFontSize] = useState(16);
+  const { setCurrentArticle, openWithCurrentArticle } = useAssistant();
   const [aiSummary, setAiSummary] = useState<string | null>(null);
   const [loadingAiSummary, setLoadingAiSummary] = useState(false);
-  const [askThread, setAskThread] = useState<{ q: string; a: string }[]>([]);
-  const [askInput, setAskInput] = useState("");
-  const [askLoading, setAskLoading] = useState(false);
   const [tags, setTags] = useState<ArticleTag[]>(article?.tags ?? []);
   const [tagInput, setTagInput] = useState("");
   const [suggestingTags, setSuggestingTags] = useState(false);
@@ -253,11 +251,23 @@ export const ArticlePanel = memo(function ArticlePanel({
     else setAiSummary(null);
   }, [article?.id, article?.aiSummary]);
 
-  // Reset the Ask-AI conversation when switching articles.
+  // Sync the currently open article with the global assistant sidebar.
   useEffect(() => {
-    setAskThread([]);
-    setAskInput("");
-  }, [article?.id]);
+    if (!article) {
+      setCurrentArticle(null);
+      return;
+    }
+    setCurrentArticle({
+      id: article.id,
+      title: article.title,
+      url: article.url || null,
+      sourceName: article.feed?.title || null,
+    });
+  }, [article, setCurrentArticle]);
+
+  useEffect(() => {
+    return () => setCurrentArticle(null);
+  }, [setCurrentArticle]);
 
   // Sync tags when switching articles.
   useEffect(() => {
@@ -455,36 +465,6 @@ export const ArticlePanel = memo(function ArticlePanel({
       setSuggestingTags(false);
     }
   }, [article, suggestingTags, addTag]);
-
-  const handleAsk = useCallback(
-    async (question: string) => {
-      if (!article || askLoading) return;
-      const q = question.trim();
-      if (!q) return;
-      setAskInput("");
-      setAskLoading(true);
-      const id = article.id;
-      try {
-        const res = await fetch("/api/ai/ask", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ articleId: id, question: q }),
-        });
-        const data = await res.json();
-        if (currentIdRef.current !== id) return;
-        if (res.ok && data.data?.answer) {
-          setAskThread((prev) => [...prev, { q, a: data.data.answer }]);
-        } else {
-          toast.error(data.error || "AI request failed");
-        }
-      } catch {
-        toast.error("Connection error");
-      } finally {
-        setAskLoading(false);
-      }
-    },
-    [article, askLoading]
-  );
 
   const handleTranslate = useCallback(async (lang?: string) => {
     const content = fullContent || article?.content || article?.summary;
@@ -974,6 +954,27 @@ export const ArticlePanel = memo(function ArticlePanel({
               )}
             </Button>
 
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() =>
+                openWithCurrentArticle(
+                  article
+                    ? {
+                        id: article.id,
+                        title: article.title,
+                        url: article.url || null,
+                        sourceName: article.feed?.title || null,
+                      }
+                    : undefined
+                )
+              }
+              title="Ask AI (i)"
+              aria-label="Ask AI about this article"
+            >
+              <MessageSquare size={15} className="text-muted-foreground" />
+            </Button>
+
             {/* Translate */}
             <div className="relative" ref={langPickerRef}>
               <div className="flex items-center">
@@ -1423,55 +1424,6 @@ export const ArticlePanel = memo(function ArticlePanel({
               </button>
             </div>
 
-            {/* Ask AI — conversation (the input is pinned to the bottom of the panel) */}
-            {(askThread.length > 0 || askLoading) ? (
-              <section aria-label="Ask AI" className="ai-surface mt-8 space-y-4 rounded-[14px] px-[18px] py-4">
-                {askThread.map((turn, i) => (
-                  <div key={i} className="space-y-1.5">
-                    <p className="flex items-start gap-2 text-[14px] font-semibold text-foreground">
-                      <MessageSquare size={15} className="mt-0.5 shrink-0 text-primary" aria-hidden />
-                      {turn.q}
-                    </p>
-                    <div
-                      className="pl-[23px] text-[14px] leading-relaxed text-foreground/85
-                        [&_h1]:mb-1 [&_h1]:mt-3 [&_h1]:text-sm [&_h1]:font-bold [&_h1]:text-foreground
-                        [&_h2]:mb-1 [&_h2]:mt-3 [&_h2]:text-sm [&_h2]:font-bold [&_h2]:text-foreground
-                        [&_h3]:mb-1 [&_h3]:mt-2 [&_h3]:text-sm [&_h3]:font-semibold [&_h3]:text-foreground
-                        [&_p]:mb-2 [&_ul]:mb-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:mb-2 [&_ol]:list-decimal [&_ol]:pl-5
-                        [&_li]:mb-1 [&_li::marker]:text-signal [&_strong]:font-semibold [&_strong]:text-foreground
-                        [&_a]:text-primary [&_a]:underline [&_hr]:my-3 [&_hr]:border-border
-                        [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:text-xs
-                        [&_blockquote]:border-l-2 [&_blockquote]:border-primary/40 [&_blockquote]:pl-3 [&_blockquote]:italic"
-                      dangerouslySetInnerHTML={{ __html: renderMarkdown(turn.a) }}
-                    />
-                  </div>
-                ))}
-                {askLoading && (
-                  <div className="flex items-center gap-2 pl-[23px] text-[13.5px] text-muted-foreground" role="status">
-                    <Loader2 size={14} className="animate-spin text-primary" aria-hidden />
-                    Thinking…
-                  </div>
-                )}
-              </section>
-            ) : (
-              <div className="mt-8 flex flex-wrap items-center gap-2">
-                <span className="text-[12.5px] text-muted-foreground">Ask AI:</span>
-                {[
-                  { label: "Key points", q: "What are the key points of this article?" },
-                  { label: "Simplify", q: "Explain this article in simple terms." },
-                  { label: "Why it matters", q: "Why does this matter and who is affected?" },
-                ].map((preset) => (
-                  <button
-                    key={preset.label}
-                    onClick={() => handleAsk(preset.q)}
-                    className="min-h-8 rounded-lg border border-border bg-card px-3 text-[12.5px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-            )}
-
             {/* Highlights */}
             {highlights.length > 0 && (
               <div className="mt-8 border-t border-border pt-5">
@@ -1617,35 +1569,6 @@ export const ArticlePanel = memo(function ArticlePanel({
             )}
           </article>
         </div>
-
-        {/* Ask AI — pinned input */}
-        <form
-          className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center px-4"
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleAsk(askInput);
-          }}
-        >
-          <div className="pointer-events-auto flex h-12 w-full max-w-[640px] items-center gap-2.5 rounded-[14px] border border-border bg-muted/90 pl-4 pr-1.5 shadow-[0_12px_40px_-8px_rgba(0,0,0,0.55)] backdrop-blur-md">
-            <MessageSquare size={17} className="shrink-0 text-primary" aria-hidden />
-            <input
-              value={askInput}
-              onChange={(e) => setAskInput(e.target.value)}
-              placeholder="Ask anything about this article…"
-              aria-label="Ask a question about this article"
-              disabled={askLoading}
-              className="h-full min-w-0 flex-1 bg-transparent text-[14px] text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-60"
-            />
-            <button
-              type="submit"
-              disabled={askLoading || !askInput.trim()}
-              aria-label="Send question"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] bg-brand text-brand-foreground transition-colors hover:bg-brand/90 disabled:opacity-40"
-            >
-              {askLoading ? <Loader2 size={16} className="animate-spin" /> : <ArrowUp size={17} />}
-            </button>
-          </div>
-        </form>
       </div>
     </>
   );
