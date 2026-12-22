@@ -3,10 +3,9 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   output: "standalone",
   serverExternalPackages: ["pg", "@prisma/client", "@prisma/adapter-pg"],
+  // The app does not use next/image, so keep the optimizer endpoint off.
   images: {
-    remotePatterns: [
-      { protocol: "https", hostname: "**" },
-    ],
+    unoptimized: true,
   },
   poweredByHeader: false,
   headers: async () => [
