@@ -23,18 +23,7 @@ docker compose exec app node scripts/reset-password.js <user> <pass>
 
 There is no test suite. Verify changes with lint, `tsc --noEmit` and by running the app.
 
-For local development without Docker, run Postgres and Redis yourself. A local `docker-compose.override.yml` (gitignored) exposes them on 127.0.0.1:5432/6379. `.env` needs `DATABASE_URL`, `REDIS_URL`, `NEXTAUTH_SECRET` and `CRON_SECRET` (≥16 chars, not a known weak value, or cron auth refuses it).
-
-### Cross-platform development
-
-In a checkout shared by Windows and Linux, **use Windows Node.js to manage dependencies, generate Prisma Client, and run Next.js**. Installing dependencies from Linux can remove the Windows native binaries needed by Lightning CSS, Tailwind CSS, and Next.js.
-
-When working from Linux in the shared checkout, these rules take precedence over the verification instructions above.
-
-- Do not run `npm install`, `npm ci`, `npm uninstall`, `npm update`, or equivalent commands. Leave `node_modules` and `.next` intact.
-- Do not run `npm run dev`, `npm run build`, or `npx prisma generate`. Provide the user with Windows PowerShell commands for these tasks and any required dependency changes.
-- Run lint and type checks only if the installed tools work without installing packages or modifying `node_modules` or `.next`.
-- For Linux installs, builds, or runtime verification, use a separate checkout with its own `node_modules` and `.next` directories. Switching branches in the same directory does not isolate these files.
+For local development without Docker, use Node.js 26 and run Postgres and Redis yourself. A local `docker-compose.override.yml` (gitignored) exposes them on 127.0.0.1:5432/6379. `.env` needs `DATABASE_URL`, `REDIS_URL`, `NEXTAUTH_SECRET` and `CRON_SECRET` (≥16 chars, not a known weak value, or cron auth refuses it).
 
 ## Architecture
 

@@ -14,7 +14,10 @@
  * Do NOT import this from client components — it pulls in node:dns and undici.
  */
 import dns from "node:dns/promises";
-import { Agent } from "undici";
+// Keep fetch and Agent from the same undici package: Node 26 bundles undici 8,
+// and passing an undici 7 Agent to built-in fetch silently drops response
+// headers and skips body decompression.
+import { Agent, fetch, type Response } from "undici";
 import { validateFeedUrl, isPrivateIP } from "./url-validator";
 
 const MAX_REDIRECTS = 5;
@@ -131,9 +134,8 @@ export async function safeFetchText(
         headers: opts.headers,
         redirect: "manual",
         signal: controller.signal,
-        // dispatcher is a Node/undici-only fetch option, absent from DOM types
         dispatcher,
-      } as RequestInit & { dispatcher: Agent });
+      });
 
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get("location");

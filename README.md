@@ -235,7 +235,7 @@ Bot commands: `/digest` (briefing now), `/status`, `/stop` (unlink), `/help`.
 
 ### Local Setup (without Docker)
 
-You need PostgreSQL 16 with the `pgvector` extension available (the `pgvector/pgvector:pg16` image works) and Redis 7. Put `DATABASE_URL`, `REDIS_URL`, `NEXTAUTH_SECRET` and `CRON_SECRET` in `.env`, then:
+You need Node.js 26, PostgreSQL 16 with the `pgvector` extension available (the `pgvector/pgvector:pg16` image works) and Redis 7. Put `DATABASE_URL`, `REDIS_URL`, `NEXTAUTH_SECRET` and `CRON_SECRET` in `.env`, then:
 
 ```bash
 npm install
