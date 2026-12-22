@@ -6,8 +6,7 @@ RUN apk add --no-cache libc6-compat
 FROM base AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --ignore-scripts && \
-    npx prisma generate || true
+RUN npm ci --ignore-scripts
 
 # ─── Builder ───────────────────────────────────────────
 FROM base AS builder
@@ -15,7 +14,8 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-RUN npx prisma generate
+# --no-install: use the locked Prisma CLI, never download another version
+RUN npx --no-install prisma generate
 # Cap the heap so a build on the 7 GB home server fails instead of starving it
 RUN NODE_OPTIONS=--max-old-space-size=1536 npm run build
 
