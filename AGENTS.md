@@ -23,7 +23,7 @@ docker compose exec app node scripts/reset-password.js <user> <pass>
 
 There is no test suite. Verify changes with lint, `tsc --noEmit` and by running the app.
 
-For local development without Docker, run Postgres and Redis yourself. A local `docker-compose.override.yml` (gitignored) exposes them on 127.0.0.1:5432/6379. `.env` needs `DATABASE_URL`, `REDIS_URL`, `NEXTAUTH_SECRET` and `CRON_SECRET` (≥16 chars, not a known weak value, or cron auth refuses it).
+For local development without Docker, use Node.js 26 and run Postgres and Redis yourself. A local `docker-compose.override.yml` (gitignored) exposes them on 127.0.0.1:5432/6379. `.env` needs `DATABASE_URL`, `REDIS_URL`, `NEXTAUTH_SECRET` and `CRON_SECRET` (≥16 chars, not a known weak value, or cron auth refuses it).
 
 ## Architecture
 
