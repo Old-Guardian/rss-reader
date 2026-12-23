@@ -4,20 +4,28 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
   type KeyboardEvent,
+  type ReactNode,
   type SyntheticEvent,
 } from "react";
 import { ArrowUp, FileText, Loader2, Paperclip, Square, X } from "lucide-react";
 import type { CurrentArticleInfo, ArticleSearchResult } from "./types";
+import { cn } from "@/lib/utils";
 import { MentionMenu } from "./MentionMenu";
+import { findMentions, mentionText, type MentionTarget } from "./mentions";
 
 export interface ComposerChip {
   key: string;
   title: string;
   kind: "pending" | "context";
+  articleId: string | null;
+  /** Set on pending chips, so a deleted mention can be brought back by undo. */
+  article?: CurrentArticleInfo;
   originalDeleted?: boolean;
 }
 
@@ -54,11 +62,40 @@ function sameMention(a: MentionState | null, b: MentionState | null): boolean {
   return a.start === b.start && a.caret === b.caret && a.query === b.query;
 }
 
+/** Shared by the textarea and its styled copy, which must wrap identically. */
+const INPUT_TEXT =
+  "whitespace-pre-wrap break-words px-1 py-0.5 text-[13px] leading-relaxed [scrollbar-width:none] [&::-webkit-scrollbar]:hidden";
+
+function renderMentions(
+  text: string,
+  mentions: Array<{ start: number; end: number }>
+): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  let pos = 0;
+  for (const { start, end } of mentions) {
+    nodes.push(text.slice(pos, start));
+    nodes.push(
+      <span
+        key={start}
+        data-mention
+        className="text-blue-600 underline underline-offset-2 dark:text-blue-400"
+      >
+        {text.slice(start, end)}
+      </span>
+    );
+    pos = end;
+  }
+  nodes.push(text.slice(pos));
+  return nodes;
+}
+
 export function Composer({
   value,
   onValueChange,
   chips,
   onRemoveChip,
+  onRestoreChip,
+  toolbar,
   editing,
   onCancelEdit,
   attachedArticleIds,
@@ -74,6 +111,9 @@ export function Composer({
   onValueChange: (value: string) => void;
   chips: ComposerChip[];
   onRemoveChip: (key: string) => void;
+  onRestoreChip: (key: string, article?: CurrentArticleInfo) => void;
+  /** Shown between the chips and the input. */
+  toolbar?: ReactNode;
   editing: boolean;
   onCancelEdit: () => void;
   attachedArticleIds: Set<string>;
@@ -86,12 +126,19 @@ export function Composer({
   onMentionMenuOpenChange: (open: boolean) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const mirrorRef = useRef<HTMLDivElement>(null);
   const listboxId = useId().replace(/:/g, "");
 
   const [mention, setMention] = useState<MentionState | null>(null);
   const [results, setResults] = useState<ArticleSearchResult[]>([]);
   const [loading, setLoading] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  // Articles referred to as "@Title" in this composer, by chip key. Chips that
+  // were never mentioned (such as the followed article) are independent of the
+  // text; for mentioned ones, deleting the text removes the chip.
+  const [mentioned, setMentioned] = useState<Map<string, MentionTarget>>(
+    () => new Map()
+  );
 
   const suppressedIndicesRef = useRef<Set<number>>(new Set());
   const prevValueRef = useRef(value);
@@ -151,10 +198,14 @@ export function Composer({
     );
     noMatchRef.current = null;
     prevValueRef.current = value;
+    const loaded = new Set(findMentions(value, chips).map((m) => m.key));
+    setMentioned(
+      new Map(chips.filter((c) => loaded.has(c.key)).map((c) => [c.key, c]))
+    );
     applyMention(null);
     setResults([]);
     setLoading(false);
-  }, [value, applyMention]);
+  }, [value, chips, applyMention]);
 
   useEffect(
     () => () => {
@@ -247,13 +298,51 @@ export function Composer({
     [applyMention]
   );
 
+  // Mentions whose article is attached, by this message or an earlier one.
+  const liveMentions = useMemo(() => {
+    const live = [...mentioned.values()].filter(
+      (t) =>
+        chips.some((c) => c.key === t.key) ||
+        (t.articleId !== null && attachedArticleIds.has(t.articleId))
+    );
+    return findMentions(value, live, mentionStart);
+  }, [value, mentioned, chips, attachedArticleIds, mentionStart]);
+
   const handleChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     const next = e.target.value;
     const prev = prevValueRef.current;
+    const caret = e.target.selectionStart ?? next.length;
     applyValueDiff(prev, next);
     prevValueRef.current = next;
     onValueChange(next);
-    updateMention(next, e.target.selectionStart ?? next.length);
+
+    // Keep the chips in step with the mentions in the text.
+    // On equal titles, prefer the article that is attached.
+    const hasChip = (key: string) => chips.some((c) => c.key === key);
+    const targets = [...mentioned.values()].sort(
+      (a, b) => Number(hasChip(b.key)) - Number(hasChip(a.key))
+    );
+    const before = new Set(
+      findMentions(prev, targets, mentionRef.current?.start ?? null).map((m) => m.key)
+    );
+    // Undo and paste bring a mention back whole; one typed by hand is a search.
+    const typing =
+      next.length - prev.length <= 1
+        ? detectMention(next, caret, suppressedIndicesRef.current)
+        : null;
+    const after = findMentions(next, targets, typing?.start ?? null);
+    const afterKeys = new Set(after.map((m) => m.key));
+    for (const key of before) {
+      if (!afterKeys.has(key) && hasChip(key)) onRemoveChip(key);
+    }
+    for (const { key, start } of after) {
+      suppressedIndicesRef.current.add(start);
+      if (!before.has(key) && !hasChip(key)) {
+        onRestoreChip(key, mentioned.get(key)?.article);
+      }
+    }
+
+    updateMention(next, caret);
   };
 
   const handleSelect = (e: SyntheticEvent<HTMLTextAreaElement>) => {
@@ -263,8 +352,15 @@ export function Composer({
   const selectResult = useCallback(
     (result: ArticleSearchResult) => {
       if (!mention) return;
-      const title = (result.title || "Untitled").replace(/\s+/g, " ").trim();
-      const inserted = `@${title} `;
+      const inserted = `${mentionText(result.title)} `;
+      const article: CurrentArticleInfo = {
+        id: result.id,
+        title: result.title,
+        url: result.url || null,
+        sourceName: result.sourceName,
+      };
+      const key =
+        chips.find((c) => c.articleId === result.id)?.key ?? `article:${result.id}`;
       const nextValue =
         value.slice(0, mention.start) +
         inserted +
@@ -275,12 +371,17 @@ export function Composer({
       prevValueRef.current = nextValue;
       pendingCaretRef.current = nextCaret;
       onValueChange(nextValue);
-      onAttachArticle({
-        id: result.id,
-        title: result.title,
-        url: result.url || null,
-        sourceName: result.sourceName,
+      setMentioned((prev) => {
+        // One entry per article, whichever chip it had before.
+        const others = [...prev].filter(([, t]) => t.articleId !== result.id);
+        return new Map(others).set(key, {
+          key,
+          title: result.title,
+          articleId: result.id,
+          article,
+        });
       });
+      onAttachArticle(article);
       applyMention(null);
       setResults([]);
       setLoading(false);
@@ -288,6 +389,7 @@ export function Composer({
     [
       mention,
       value,
+      chips,
       onValueChange,
       onAttachArticle,
       applyMention,
@@ -337,11 +439,32 @@ export function Composer({
       }
     }
 
+    // Delete a mention as one unit: select it and let the key remove it.
+    if (e.key === "Backspace" || e.key === "Delete") {
+      const el = e.currentTarget;
+      const caret = el.selectionStart;
+      if (caret === el.selectionEnd) {
+        const hit = liveMentions.find((m) =>
+          e.key === "Backspace" ? m.end === caret : m.start === caret
+        );
+        if (hit) el.setSelectionRange(hit.start, hit.end);
+      }
+      return;
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       onSubmit(value);
     }
   };
+
+  const highlight = liveMentions.length > 0;
+  const syncMirrorScroll = () => {
+    if (mirrorRef.current && textareaRef.current) {
+      mirrorRef.current.scrollTop = textareaRef.current.scrollTop;
+    }
+  };
+  useLayoutEffect(syncMirrorScroll, [value, highlight]);
 
   const activeResult = mention ? results[activeIndex] : undefined;
 
@@ -405,6 +528,8 @@ export function Composer({
         </div>
       )}
 
+      {toolbar}
+
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -423,33 +548,58 @@ export function Composer({
             onSelect={selectResult}
           />
         )}
-        <textarea
-          ref={textareaRef}
-          value={value}
-          onChange={handleChange}
-          onSelect={handleSelect}
-          onBlur={() => {
-            if (mention) dismissMention();
-          }}
-          onKeyDown={handleKeyDown}
-          rows={2}
-          placeholder={
-            editing
-              ? "Update your message… use @ to attach an article"
-              : "Ask a follow-up… use @ to attach an article"
-          }
-          aria-label={editing ? "Edit message" : "Message assistant"}
-          role="combobox"
-          aria-expanded={mention !== null}
-          aria-controls={listboxId}
-          aria-autocomplete="list"
-          aria-haspopup="listbox"
-          aria-activedescendant={
-            activeResult ? `${listboxId}-option-${activeIndex}` : undefined
-          }
-          readOnly={stopping}
-          className="max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-1 py-0.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
-        />
+        <div className="relative min-w-0 flex-1">
+          {/* A textarea cannot style part of its text: while it has mentions,
+              its own text is transparent and this copy behind it is shown. */}
+          {highlight && (
+            <div
+              ref={mirrorRef}
+              aria-hidden
+              className={cn(
+                INPUT_TEXT,
+                "pointer-events-none absolute inset-0 overflow-hidden text-foreground"
+              )}
+            >
+              {renderMentions(value, liveMentions)}
+              {/* Keep the height of a trailing empty line. */}
+              {"\u200b"}
+            </div>
+          )}
+          <textarea
+            ref={textareaRef}
+            value={value}
+            onChange={handleChange}
+            onSelect={handleSelect}
+            onBlur={() => {
+              if (mention) dismissMention();
+            }}
+            onKeyDown={handleKeyDown}
+            onScroll={syncMirrorScroll}
+            rows={2}
+            placeholder={
+              editing
+                ? "Update your message… use @ to attach an article"
+                : "Ask a follow-up… use @ to attach an article"
+            }
+            aria-label={editing ? "Edit message" : "Message assistant"}
+            role="combobox"
+            aria-expanded={mention !== null}
+            aria-controls={listboxId}
+            aria-autocomplete="list"
+            aria-haspopup="listbox"
+            aria-activedescendant={
+              activeResult ? `${listboxId}-option-${activeIndex}` : undefined
+            }
+            readOnly={stopping}
+            className={cn(
+              INPUT_TEXT,
+              "relative block max-h-36 min-h-[44px] w-full resize-none overflow-y-auto bg-transparent outline-none placeholder:text-muted-foreground",
+              highlight
+                ? "text-transparent caret-foreground selection:bg-primary/30 selection:text-transparent"
+                : "text-foreground"
+            )}
+          />
+        </div>
         {isBusy ? (
           <button
             type="button"

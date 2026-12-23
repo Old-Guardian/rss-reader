@@ -502,12 +502,15 @@ export function ConversationView({
           key: `ctx:${item.id}`,
           title: item.title,
           kind: "context" as const,
+          articleId: item.articleId,
           originalDeleted: item.articleId === null,
         })),
         ...editNewAttachments.map((article) => ({
           key: `article:${article.id}`,
           title: article.title,
           kind: "pending" as const,
+          articleId: article.id,
+          article,
         })),
       ];
     }
@@ -515,6 +518,8 @@ export function ConversationView({
       key: `article:${article.id}`,
       title: article.title,
       kind: "pending" as const,
+      articleId: article.id,
+      article,
     }));
   }, [editingMessageId, editKeptItems, editNewAttachments, pendingAttachments]);
 
@@ -614,6 +619,19 @@ export function ConversationView({
       }
     },
     [editingMessageId, removePending]
+  );
+
+  // Undo brought a deleted mention back, so its chip returns too.
+  const handleRestoreChip = useCallback(
+    (key: string, article?: CurrentArticleInfo) => {
+      const itemId = key.startsWith("ctx:") ? key.slice(4) : null;
+      if (itemId && editSourceItems.some((item) => item.id === itemId)) {
+        setEditKeptIds((prev) => new Set(prev).add(itemId));
+      } else if (article) {
+        handleAttachArticle(article);
+      }
+    },
+    [editSourceItems, handleAttachArticle]
   );
 
   const handleSend = useCallback(
@@ -1012,50 +1030,52 @@ export function ConversationView({
           </button>
         )}
 
-        {selectedModel && (
-          <div className="mb-2 flex flex-wrap items-center gap-1.5">
-            <select
-              aria-label="Model"
-              value={selectedModel.id}
-              onChange={(e) => handleModelChange(e.target.value)}
-              className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
-            >
-              {(chatModels?.providers ?? [])
-                .filter((p) => p.models.length > 0)
-                .map((p) => (
-                  <optgroup key={p.id} label={p.name}>
-                    {p.models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.displayName || m.modelId}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-            </select>
-            {effortOptions.length > 0 && (
-              <select
-                aria-label="Reasoning effort"
-                value={selectedEffort ?? ""}
-                onChange={(e) =>
-                  setSelectedEffort(e.target.value as EffortLevel)
-                }
-                className="h-7 w-auto max-w-full shrink-0 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
-              >
-                {effortOptions.map((eff) => (
-                  <option key={eff} value={eff}>
-                    {effortLabel(eff, selectedModel.reasoningStyle)}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-        )}
-
         <Composer
           value={input}
           onValueChange={setInput}
           chips={composerChips}
           onRemoveChip={handleRemoveChip}
+          onRestoreChip={handleRestoreChip}
+          toolbar={
+            selectedModel && (
+              <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                <select
+                  aria-label="Model"
+                  value={selectedModel.id}
+                  onChange={(e) => handleModelChange(e.target.value)}
+                  className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
+                >
+                  {(chatModels?.providers ?? [])
+                    .filter((p) => p.models.length > 0)
+                    .map((p) => (
+                      <optgroup key={p.id} label={p.name}>
+                        {p.models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.displayName || m.modelId}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                </select>
+                {effortOptions.length > 0 && (
+                  <select
+                    aria-label="Reasoning effort"
+                    value={selectedEffort ?? ""}
+                    onChange={(e) =>
+                      setSelectedEffort(e.target.value as EffortLevel)
+                    }
+                    className="h-7 w-auto max-w-full shrink-0 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
+                  >
+                    {effortOptions.map((eff) => (
+                      <option key={eff} value={eff}>
+                        {effortLabel(eff, selectedModel.reasoningStyle)}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )
+          }
           editing={isEditing}
           onCancelEdit={finishEdit}
           attachedArticleIds={attachedArticleIds}
