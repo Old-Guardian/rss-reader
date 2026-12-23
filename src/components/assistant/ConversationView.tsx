@@ -76,10 +76,9 @@ function cloneMessages(messages: AssistantUIMessage[]): AssistantUIMessage[] {
   }));
 }
 
-interface PendingConfirmAction {
-  kind: "edit" | "regenerate";
-  messageId: string;
-}
+type PendingConfirmAction =
+  | { kind: "edit"; messageId: string; text: string }
+  | { kind: "regenerate"; messageId: string };
 
 export function ConversationView({
   conversationId,
@@ -148,8 +147,22 @@ export function ConversationView({
     if (saved) setInput(saved.input);
   }, []);
 
+  // Items are saved with the message, before the reply starts: show them while
+  // it streams. Messages are left alone, useChat owns them until it finishes.
+  const refreshContextItems = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/conversations/${conversationId}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json?.data) setContextItems(json.data.contextItems);
+    } catch {
+      /* loadConversation runs once the reply finishes */
+    }
+  }, [conversationId]);
+
   const acceptSend = useCallback(() => {
     sendAcceptedRef.current = true;
+    void refreshContextItems();
     const kind = requestKindRef.current;
     if (kind === "send") {
       markConversationCreated();
@@ -158,7 +171,7 @@ export function ConversationView({
       // Restore the draft that was set aside when editing started.
       finishEdit();
     }
-  }, [markConversationCreated, clearPending, finishEdit]);
+  }, [markConversationCreated, clearPending, finishEdit, refreshContextItems]);
 
   const transport = useMemo(
     () =>
@@ -547,8 +560,7 @@ export function ConversationView({
   const handleAttachArticle = useCallback(
     (article: CurrentArticleInfo) => {
       if (editingMessageId) {
-        if (editKeptItems.some((item) => item.articleId === article.id)) return;
-        if (editNewAttachments.some((item) => item.id === article.id)) return;
+        if (attachedArticleIds.has(article.id)) return;
         if (
           editKeptIds.size + editNewAttachments.length >=
           MAX_ATTACHED_ARTICLES
@@ -565,11 +577,13 @@ export function ConversationView({
         );
         return;
       }
-      attachPending(article);
+      if (contextItems.some((item) => item.articleId === article.id)) return;
+      attachPending(article, true);
     },
     [
       editingMessageId,
-      editKeptItems,
+      attachedArticleIds,
+      contextItems,
       editKeptIds,
       editNewAttachments,
       attachPending,
@@ -715,7 +729,6 @@ export function ConversationView({
     async (targetMessage: AssistantUIMessage) => {
       if (isBusy) return;
       clearError();
-      if (editingMessageId) finishEdit();
       const snapshot = cloneMessages(messages);
       sendAcceptedRef.current = false;
       requestKindRef.current = "regenerate";
@@ -745,8 +758,6 @@ export function ConversationView({
     [
       isBusy,
       clearError,
-      editingMessageId,
-      finishEdit,
       messages,
       regenerate,
       setMessages,
@@ -767,46 +778,46 @@ export function ConversationView({
         return ownerId === targetMessage.id;
       });
 
-      if (!editingMessageId) {
-        savedDraftRef.current = { input };
-      }
+      savedDraftRef.current = { input };
       setEditingMessageId(targetMessage.id);
       setEditSourceItems(items);
       setEditKeptIds(new Set(items.map((i) => i.id)));
       setEditNewAttachments([]);
       setInput(getMessageText(targetMessage));
     },
-    [isBusy, messages, contextItems, editingMessageId, input]
+    [isBusy, messages, contextItems, input]
   );
 
+  const runAction = useCallback(
+    (action: PendingConfirmAction) => {
+      if (action.kind === "edit") {
+        void handleEditSubmit(action.text);
+        return;
+      }
+      const target = messages.find((m) => m.id === action.messageId);
+      if (target) void executeRegenerate(target);
+    },
+    [messages, handleEditSubmit, executeRegenerate]
+  );
+
+  // Ask first when later turns would be discarded, at the moment that does it.
   const requestAction = useCallback(
     (action: PendingConfirmAction) => {
       if (isBusy) return;
       const targetIndex = messages.findIndex((m) => m.id === action.messageId);
-      if (targetIndex === -1) return;
-      const hasLaterUserMessage = messages
-        .slice(targetIndex + 1)
-        .some((m) => m.role === "user");
-      if (hasLaterUserMessage) {
-        setConfirmAction(action);
-        return;
-      }
-      const target = messages[targetIndex];
-      if (action.kind === "edit") startEdit(target);
-      else void executeRegenerate(target);
+      const hasLaterTurn =
+        targetIndex !== -1 &&
+        messages.slice(targetIndex + 1).some((m) => m.role === "user");
+      if (hasLaterTurn) setConfirmAction(action);
+      else runAction(action);
     },
-    [isBusy, messages, startEdit, executeRegenerate]
+    [isBusy, messages, runAction]
   );
 
   const handleConfirmAction = useCallback(() => {
-    const action = confirmAction;
     setConfirmAction(null);
-    if (!action) return;
-    const target = messages.find((m) => m.id === action.messageId);
-    if (!target) return;
-    if (action.kind === "edit") startEdit(target);
-    else void executeRegenerate(target);
-  }, [confirmAction, messages, startEdit, executeRegenerate]);
+    if (confirmAction) runAction(confirmAction);
+  }, [confirmAction, runAction]);
 
   const handleStop = useCallback(async () => {
     if (stopping) return;
@@ -953,11 +964,10 @@ export function ConversationView({
                   reasoningStyle={model?.reasoningStyle ?? null}
                   contextItems={items}
                   truncatedItemIds={truncatedItemIds}
-                  disabled={isBusy}
+                  disabled={isBusy || isEditing}
                   onEdit={
                     msg.role === "user"
-                      ? () =>
-                          requestAction({ kind: "edit", messageId: msg.id })
+                      ? () => startEdit(msg)
                       : undefined
                   }
                   onRegenerate={
@@ -1052,8 +1062,10 @@ export function ConversationView({
           currentArticle={currentArticle}
           onAttachArticle={handleAttachArticle}
           onSubmit={(text) => {
-            if (editingMessageId) void handleEditSubmit(text);
-            else void handleSend(text);
+            if (!editingMessageId) void handleSend(text);
+            else if (text.trim()) {
+              requestAction({ kind: "edit", messageId: editingMessageId, text });
+            }
           }}
           onStop={handleStop}
           isBusy={isBusy}
@@ -1066,15 +1078,15 @@ export function ConversationView({
         open={confirmAction !== null}
         title={
           confirmAction?.kind === "edit"
-            ? "Edit this message?"
+            ? "Save this edit?"
             : "Regenerate this reply?"
         }
         description={
           confirmAction?.kind === "edit"
-            ? "Editing this message will permanently remove all later messages and their attached articles from this conversation."
+            ? "Saving this edit will permanently remove all later messages and their attached articles from this conversation."
             : "Regenerating this reply will permanently remove all later messages and their attached articles from this conversation."
         }
-        confirmLabel={confirmAction?.kind === "edit" ? "Edit message" : "Regenerate"}
+        confirmLabel={confirmAction?.kind === "edit" ? "Save and resend" : "Regenerate"}
         variant="danger"
         onCancel={() => setConfirmAction(null)}
         onConfirm={handleConfirmAction}

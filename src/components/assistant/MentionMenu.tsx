@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useRef } from "react";
 import { Check, FileText, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { ArticleSearchResult } from "./types";
@@ -21,8 +22,20 @@ export function MentionMenu({
   onHover: (index: number) => void;
   onSelect: (result: ArticleSearchResult) => void;
 }) {
+  const listRef = useRef<HTMLUListElement>(null);
+
+  // Keyboard navigation can move past the visible part of the list.
+  useEffect(() => {
+    listRef.current?.children[activeIndex]?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex]);
+
   return (
-    <div className="absolute bottom-full left-0 right-0 z-30 mb-1 overflow-hidden rounded-lg border border-border bg-background shadow-lg">
+    <div
+      // Pressing the header or scrollbar must not blur the textarea, which
+      // would close the menu.
+      onMouseDown={(e) => e.preventDefault()}
+      className="absolute bottom-full left-0 right-0 z-30 mb-1 overflow-hidden rounded-lg border border-border bg-background shadow-lg"
+    >
       <div className="flex items-center gap-1.5 border-b border-border bg-muted/40 px-2.5 py-1.5 text-[10.5px] text-muted-foreground">
         {loading ? (
           <>
@@ -36,6 +49,7 @@ export function MentionMenu({
         )}
       </div>
       <ul
+        ref={listRef}
         id={listboxId}
         role="listbox"
         aria-label="Article suggestions"

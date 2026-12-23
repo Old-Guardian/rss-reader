@@ -82,7 +82,8 @@ export interface AssistantContextValue {
   conversationKey: number;
   isNewConversation: boolean;
   pendingAttachments: CurrentArticleInfo[];
-  attachPending: (article: CurrentArticleInfo) => void;
+  /** `pin` (an @ mention) keeps the article attached when the user moves on. */
+  attachPending: (article: CurrentArticleInfo, pin?: boolean) => void;
   removePending: (articleId: string) => void;
   clearPending: () => void;
   startNewConversation: () => void;
@@ -113,12 +114,14 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   // both there and in existing conversations.
   const pendingAttachments = useMemo(() => {
     if (!isNewConversation) return manualAttachments;
-    const auto =
-      currentArticle && !removedAutoIds.has(currentArticle.id)
-        ? [currentArticle]
-        : [];
-    const seen = new Set(auto.map((a) => a.id));
-    return [...auto, ...manualAttachments.filter((a) => !seen.has(a.id))];
+    if (!currentArticle || removedAutoIds.has(currentArticle.id)) {
+      return manualAttachments;
+    }
+    const others = manualAttachments.filter((a) => a.id !== currentArticle.id);
+    // Mentions the user picked win over the followed article at the limit.
+    return others.length >= MAX_ATTACHED_ARTICLES
+      ? manualAttachments
+      : [currentArticle, ...others];
   }, [isNewConversation, currentArticle, removedAutoIds, manualAttachments]);
 
   const restoreAuto = useCallback((articleId: string) => {
@@ -154,19 +157,23 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   }, [setOpen]);
 
   const attachPending = useCallback(
-    (article: CurrentArticleInfo) => {
-      if (pendingAttachments.some((a) => a.id === article.id)) return;
-      if (pendingAttachments.length >= MAX_ATTACHED_ARTICLES) {
+    (article: CurrentArticleInfo, pin = false) => {
+      const others = pendingAttachments.filter((a) => a.id !== article.id);
+      if (others.length >= MAX_ATTACHED_ARTICLES) {
         toast.error(
           `A message can attach at most ${MAX_ATTACHED_ARTICLES} articles.`
         );
+        return;
+      }
+      if (isNewConversation && !pin) {
+        restoreAuto(article.id);
         return;
       }
       setManualAttachments((prev) =>
         prev.some((a) => a.id === article.id) ? prev : [...prev, article]
       );
     },
-    [pendingAttachments]
+    [isNewConversation, pendingAttachments, restoreAuto]
   );
 
   const removePending = useCallback(

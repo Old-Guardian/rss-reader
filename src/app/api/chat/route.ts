@@ -65,9 +65,9 @@ const editRequestSchema = requestBaseSchema.extend({
   action: z.literal("edit"),
   messageId: z.string().trim().min(1).max(128),
   message: userMessageSchema,
-  keepContextItemIds: z
-    .array(z.string().trim().min(1))
-    .max(MAX_ARTICLES_PER_MESSAGE),
+  // Not capped here: a message from before items had an owner can hold more
+  // than the limit, which only applies when adding articles.
+  keepContextItemIds: z.array(z.string().trim().min(1)).max(1000),
   attachArticleIds: z
     .array(z.string().trim().min(1))
     .max(MAX_ARTICLES_PER_MESSAGE)
@@ -516,7 +516,10 @@ export async function POST(req: NextRequest): Promise<Response> {
       .map((s) => ({ id: generateId(), ...s }));
 
     if (body.action === "edit") {
-      if (keptTargetItems.length + newSnapshots.length > MAX_ARTICLES_PER_MESSAGE) {
+      if (
+        newSnapshots.length > 0 &&
+        keptTargetItems.length + newSnapshots.length > MAX_ARTICLES_PER_MESSAGE
+      ) {
         return NextResponse.json(
           {
             error: `A message can attach at most ${MAX_ARTICLES_PER_MESSAGE} articles`,

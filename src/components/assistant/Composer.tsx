@@ -97,6 +97,9 @@ export function Composer({
   const prevValueRef = useRef(value);
   const pendingCaretRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
+  // A query that matched nothing: typing on cannot match either, so the text is
+  // not a mention and Enter must send again.
+  const noMatchRef = useRef<{ start: number; query: string } | null>(null);
   const mentionRef = useRef<MentionState | null>(null);
 
   const applyMention = useCallback(
@@ -142,12 +145,16 @@ export function Composer({
   useEffect(() => {
     const prev = prevValueRef.current;
     if (prev === value) return;
-    applyValueDiff(prev, value);
+    // Mentions in loaded text (an edited message, a restored draft) are done.
+    suppressedIndicesRef.current = new Set(
+      [...value.matchAll(/@/g)].map((m) => m.index)
+    );
+    noMatchRef.current = null;
     prevValueRef.current = value;
     applyMention(null);
     setResults([]);
     setLoading(false);
-  }, [value, applyValueDiff, applyMention]);
+  }, [value, applyMention]);
 
   useEffect(
     () => () => {
@@ -156,10 +163,13 @@ export function Composer({
     [onMentionMenuOpenChange]
   );
 
-  // Opening a new edit context closes any stale menu/suppression.
+  // Starting an edit moves to the composer, with the caret after the text.
   useEffect(() => {
-    suppressedIndicesRef.current = new Set();
     applyMention(null);
+    const el = textareaRef.current;
+    if (!editing || !el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
   }, [editing, applyMention]);
 
   // Restore caret after a programmatic mention insertion.
@@ -202,6 +212,9 @@ export function Composer({
         if (seq !== requestSeqRef.current) return;
         if (res.ok && Array.isArray(json?.data)) {
           setResults(json.data as ArticleSearchResult[]);
+          if (json.data.length === 0) {
+            noMatchRef.current = { start: mentionStart, query: mentionQuery };
+          }
         } else {
           setResults([]);
         }
@@ -222,7 +235,14 @@ export function Composer({
         caret,
         suppressedIndicesRef.current
       );
-      applyMention(next);
+      const noMatch = noMatchRef.current;
+      const hopeless =
+        next !== null &&
+        noMatch !== null &&
+        next.start === noMatch.start &&
+        next.query.length > noMatch.query.length &&
+        next.query.startsWith(noMatch.query);
+      applyMention(hopeless ? null : next);
     },
     [applyMention]
   );
@@ -255,14 +275,12 @@ export function Composer({
       prevValueRef.current = nextValue;
       pendingCaretRef.current = nextCaret;
       onValueChange(nextValue);
-      if (!attachedArticleIds.has(result.id)) {
-        onAttachArticle({
-          id: result.id,
-          title: result.title,
-          url: result.url || null,
-          sourceName: result.sourceName,
-        });
-      }
+      onAttachArticle({
+        id: result.id,
+        title: result.title,
+        url: result.url || null,
+        sourceName: result.sourceName,
+      });
       applyMention(null);
       setResults([]);
       setLoading(false);
@@ -270,7 +288,6 @@ export function Composer({
     [
       mention,
       value,
-      attachedArticleIds,
       onValueChange,
       onAttachArticle,
       applyMention,
@@ -290,6 +307,8 @@ export function Composer({
     // to the IME, not to the menu or send.
     if (e.nativeEvent.isComposing) return;
 
+    // With nothing to pick, only Escape belongs to the menu.
+    const menuHasKeys = loading || results.length > 0;
     if (mention) {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -297,7 +316,7 @@ export function Composer({
         dismissMention();
         return;
       }
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (menuHasKeys && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
         e.preventDefault();
         e.stopPropagation();
         if (results.length > 0) {
@@ -309,7 +328,7 @@ export function Composer({
         }
         return;
       }
-      if (e.key === "Enter" || e.key === "Tab") {
+      if (menuHasKeys && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) {
         e.preventDefault();
         e.stopPropagation();
         const selected = results[activeIndex];
