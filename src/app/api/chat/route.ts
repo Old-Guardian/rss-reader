@@ -12,17 +12,26 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import { AIModelNotFoundError, resolveChatModel } from "@/lib/ai/registry";
-import { outputTokenLimit } from "@/lib/ai/effort";
 import {
+  beginActiveCompaction,
+  finishActiveCompaction,
   registerActiveGeneration,
   unregisterActiveGeneration,
+  type PendingChatRequest,
 } from "@/lib/ai/conversation/active";
+import {
+  estimateNextRequestTokens,
+  estimateTokens,
+  planCompactionRange,
+  selectEffectiveCompaction,
+  type BudgetMessage,
+} from "@/lib/ai/conversation/budget";
+import { runCompaction, type CompactionResult } from "@/lib/ai/conversation/compaction";
 import { prepareArticleSnapshots } from "@/lib/ai/conversation/snapshot";
 import {
   buildConversationInstructions,
   buildConversationMessages,
   extractTextFromParts,
-  reserveOutputTokens,
   type ContextItemInput,
   type HistoryMessageInput,
 } from "@/lib/ai/conversation/prompt";
@@ -34,6 +43,13 @@ import {
 const MAX_USER_CHARS = 20_000;
 const MAX_ARTICLES_PER_MESSAGE = 10;
 const STALE_STREAMING_MS = 10 * 60 * 1000;
+
+class ConversationDeletedError extends Error {
+  constructor() {
+    super("Conversation deleted");
+    this.name = "ConversationDeletedError";
+  }
+}
 
 const userMessagePartSchema = z.object({
   type: z.literal("text"),
@@ -285,7 +301,7 @@ export async function POST(req: NextRequest): Promise<Response> {
     return NextResponse.json({ error: "Message not found" }, { status: 404 });
   }
 
-  // Enforce one active generation per conversation (I5)
+  // Enforce one active generation/compaction per conversation (I5)
   const controller = registerActiveGeneration(body.conversationId);
   if (!controller) {
     return NextResponse.json(
@@ -297,37 +313,53 @@ export async function POST(req: NextRequest): Promise<Response> {
   let generationStarted = false;
 
   try {
-    // Read current history/items first so invalid edit/regenerate targets fail
-    // with a 4xx before model resolution and before any writes.
-    const [existingMessages, existingContextItems] = await Promise.all([
-      prisma.conversationMessage.findMany({
-        where: { conversationId: body.conversationId },
-        orderBy: { seq: "asc" },
-        select: {
-          id: true,
-          seq: true,
-          role: true,
-          parts: true,
-          status: true,
-          createdAt: true,
-        },
-      }),
-      prisma.conversationContextItem.findMany({
-        where: { conversationId: body.conversationId },
-        orderBy: { createdAt: "asc" },
-        select: {
-          id: true,
-          messageId: true,
-          articleId: true,
-          kind: true,
-          title: true,
-          url: true,
-          sourceName: true,
-          content: true,
-          createdAt: true,
-        },
-      }),
-    ]);
+    // Read current history, items, and compactions first so invalid
+    // edit/regenerate targets fail with a 4xx before model resolution and writes.
+    const [existingMessages, existingContextItems, existingCompactions] =
+      await Promise.all([
+        prisma.conversationMessage.findMany({
+          where: { conversationId: body.conversationId },
+          orderBy: { seq: "asc" },
+          select: {
+            id: true,
+            seq: true,
+            role: true,
+            parts: true,
+            status: true,
+            modelId: true,
+            inputTokens: true,
+            omittedTurns: true,
+            truncatedItemIds: true,
+            createdAt: true,
+          },
+        }),
+        prisma.conversationContextItem.findMany({
+          where: { conversationId: body.conversationId },
+          orderBy: { createdAt: "asc" },
+          select: {
+            id: true,
+            messageId: true,
+            articleId: true,
+            kind: true,
+            title: true,
+            url: true,
+            sourceName: true,
+            content: true,
+            estimatedTokens: true,
+            createdAt: true,
+          },
+        }),
+        prisma.conversationCompaction.findMany({
+          where: { conversationId: body.conversationId },
+          select: {
+            id: true,
+            throughMessageId: true,
+            summary: true,
+            createdAt: true,
+            throughMessage: { select: { seq: true } },
+          },
+        }),
+      ]);
 
     type LoadedMessage = (typeof existingMessages)[number];
     type LoadedContextItem = (typeof existingContextItems)[number];
@@ -424,7 +456,10 @@ export async function POST(req: NextRequest): Promise<Response> {
     let deleteContextItemIds: string[] = [];
     let keptTargetItems: LoadedContextItem[] = [];
     let keptContextItemIds = new Set<string>();
-    let historyForPrompt: HistoryMessageInput[];
+    let baseHistoryMessages: LoadedMessage[];
+    let compactableSourceMessages: LoadedMessage[];
+    let compactionBeforeSeq: number;
+    let trailingMessages: HistoryMessageInput[];
     let snapshotOwnerMessageId: string | null = null;
     let structuralFirstTurn: boolean;
     let titleUserText: string;
@@ -436,13 +471,10 @@ export async function POST(req: NextRequest): Promise<Response> {
       const lastSeq = existingMessages.at(-1)?.seq ?? 0;
       newUserSeq = lastSeq + 1;
       assistantSeq = lastSeq + 2;
-      historyForPrompt = [
-        ...existingMessages.map((m) => ({
-          role: m.role as "user" | "assistant",
-          parts: m.parts,
-        })),
-        { role: "user" as const, parts: body.message.parts },
-      ];
+      baseHistoryMessages = existingMessages;
+      compactableSourceMessages = existingMessages;
+      compactionBeforeSeq = newUserSeq;
+      trailingMessages = [{ role: "user", parts: body.message.parts }];
       snapshotOwnerMessageId = body.message.id;
       structuralFirstTurn = existingMessages.length === 0;
       titleUserText = userText ?? "";
@@ -475,13 +507,10 @@ export async function POST(req: NextRequest): Promise<Response> {
         return Boolean(owner && owner.seq < target.seq);
       });
 
-      historyForPrompt = [
-        ...earlierMessages.map((m) => ({
-          role: m.role as "user" | "assistant",
-          parts: m.parts,
-        })),
-        { role: "user" as const, parts: body.message.parts },
-      ];
+      baseHistoryMessages = earlierMessages;
+      compactableSourceMessages = earlierMessages;
+      compactionBeforeSeq = target.seq;
+      trailingMessages = [{ role: "user", parts: body.message.parts }];
       snapshotOwnerMessageId = target.id;
       structuralFirstTurn = !earlierMessages.some((m) => m.role === "assistant");
       titleUserText = userText ?? "";
@@ -495,10 +524,13 @@ export async function POST(req: NextRequest): Promise<Response> {
         const owner = existingMessages.find((m) => m.id === ownerId);
         return Boolean(owner && owner.seq < target.seq);
       });
-      historyForPrompt = earlierMessages.map((m) => ({
-        role: m.role as "user" | "assistant",
-        parts: m.parts,
-      }));
+      baseHistoryMessages = earlierMessages;
+      // Never compact the user message currently being answered.
+      compactableSourceMessages = existingMessages.filter(
+        (m) => m.seq < precedingUserMessage!.seq
+      );
+      compactionBeforeSeq = precedingUserMessage!.seq;
+      trailingMessages = [];
       snapshotOwnerMessageId = null;
       structuralFirstTurn = !earlierMessages.some((m) => m.role === "assistant");
       titleUserText = extractTextFromParts(precedingUserMessage!.parts).trim();
@@ -529,6 +561,148 @@ export async function POST(req: NextRequest): Promise<Response> {
       }
     }
 
+    const language = aiSettings?.language || "en";
+    const instructions = buildConversationInstructions(language);
+
+    const effectiveCompaction = selectEffectiveCompaction(
+      existingCompactions.map((c) => ({
+        id: c.id,
+        throughMessageId: c.throughMessageId,
+        throughSeq: c.throughMessage.seq,
+        summary: c.summary,
+        createdAt: c.createdAt,
+      })),
+      compactionBeforeSeq
+    );
+
+    const budgetMessages: BudgetMessage[] = existingMessages.map((m) => ({
+      ...m,
+      role: m.role as "user" | "assistant",
+    }));
+
+    const estimate = estimateNextRequestTokens({
+      model: {
+        contextLength: resolved.record.contextLength,
+        maxOutput: resolved.record.maxOutput,
+        providerKind: resolved.effectiveKind,
+        effort: resolved.effort,
+      },
+      selectedModelId: resolved.record.id,
+      instructions,
+      messages: budgetMessages,
+      contextItems: existingContextItems.map((i) => ({
+        id: i.id,
+        messageId: i.messageId,
+        estimatedTokens: i.estimatedTokens ?? estimateTokens(i.content),
+      })),
+      pendingItems: newSnapshots.map((s) => ({
+        id: s.id,
+        estimatedTokens: s.estimatedTokens,
+      })),
+      effectiveCompaction,
+      draftText: body.action === "regenerate" ? "" : userText ?? "",
+      mode: body.action,
+      targetMessageId: body.action === "send" ? null : body.messageId,
+      editKeptItemIds: body.action === "edit" ? keptContextItemIds : null,
+    });
+
+    const compactionPlan = planCompactionRange({
+      messages: compactableSourceMessages.map((m) => ({
+        ...m,
+        role: m.role as "user" | "assistant",
+      })),
+      effectiveCompaction,
+      contextLength: resolved.record.contextLength,
+    });
+
+    let newCompaction: (CompactionResult & {
+      throughMessageId: string;
+      throughSeq: number;
+    }) | null = null;
+
+    if (estimate.willCompact && compactionPlan.canCompact && compactionPlan.throughMessageId && compactionPlan.throughSeq !== null) {
+      const pendingRequest: PendingChatRequest = {
+        action: body.action,
+        targetMessageId: body.action === "send" ? null : body.messageId,
+        text: body.action === "regenerate" ? "" : userText ?? "",
+        attachArticles: newSnapshots.map((s) => ({
+          id: s.articleId,
+          title: s.title,
+          url: s.url,
+          sourceName: s.sourceName,
+          estimatedTokens: s.estimatedTokens,
+        })),
+        keepContextItemIds: body.action === "edit" ? body.keepContextItemIds : [],
+      };
+
+      const enteredCompacting = beginActiveCompaction(
+        body.conversationId,
+        controller,
+        pendingRequest
+      );
+      if (!enteredCompacting) {
+        return NextResponse.json(
+          { error: "Compaction cancelled", code: "compaction_cancelled" },
+          { status: 409 }
+        );
+      }
+
+      const lastEligibleAssistant = [...compactableSourceMessages]
+        .reverse()
+        .find((m) => m.role === "assistant");
+
+      try {
+        const result = await runCompaction({
+          userId,
+          selectedModelId: resolved.record.id,
+          selectedContextLength: resolved.record.contextLength,
+          lastReplyModelId: lastEligibleAssistant?.modelId ?? null,
+          previousSummary: effectiveCompaction?.summary ?? null,
+          messages: compactionPlan.compactableMessages,
+          signal: controller.signal,
+        });
+        newCompaction = {
+          ...result,
+          throughMessageId: compactionPlan.throughMessageId,
+          throughSeq: compactionPlan.throughSeq,
+        };
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          console.error(
+            "[Chat] Automatic compaction failed, falling back to omitting older turns:",
+            err
+          );
+        }
+      }
+
+      // Synchronously check abort and switch back to "generating" right before
+      // the DB transaction so a stop is either a clean cancel or a normal
+      // stopped reply.
+      const proceedToGenerate = finishActiveCompaction(
+        body.conversationId,
+        controller
+      );
+      if (!proceedToGenerate) {
+        return NextResponse.json(
+          { error: "Compaction cancelled", code: "compaction_cancelled" },
+          { status: 409 }
+        );
+      }
+    }
+
+    const appliedSummary = newCompaction?.summary ?? effectiveCompaction?.summary ?? null;
+    const appliedThroughSeq = newCompaction?.throughSeq ?? effectiveCompaction?.throughSeq ?? -Infinity;
+
+    const historyForPrompt: HistoryMessageInput[] = [
+      ...baseHistoryMessages
+        .filter((m) => m.seq > appliedThroughSeq)
+        .map((m) => ({
+          role: m.role as "user" | "assistant",
+          parts: m.parts,
+        })),
+      ...trailingMessages,
+    ];
+
     const contextItemsForPrompt: ContextItemInput[] = [
       ...remainingExistingItems.map((i) => ({
         id: i.id,
@@ -546,14 +720,15 @@ export async function POST(req: NextRequest): Promise<Response> {
       })),
     ];
 
-    const language = aiSettings?.language || "en";
-    const instructions = buildConversationInstructions(language);
-    const { messages, omittedTurns, truncatedItemIds } =
+    const { messages, omittedTurns, truncatedItemIds, maxOutputTokens } =
       buildConversationMessages({
         contextItems: contextItemsForPrompt,
+        summary: appliedSummary,
         history: historyForPrompt,
         contextLength: resolved.record.contextLength,
         maxOutput: resolved.record.maxOutput,
+        providerKind: resolved.effectiveKind,
+        effort: resolved.effort,
         instructions,
       });
 
@@ -561,14 +736,24 @@ export async function POST(req: NextRequest): Promise<Response> {
     const isFirstTurn = structuralFirstTurn && !existingConv?.title;
 
     const assistantMessageId = generateId();
+    const now = new Date();
 
-    // All writes happen in one transaction after the model is resolved and the
-    // prompt is built; any earlier failure leaves existing history untouched.
+    // All writes happen in one transaction after the model is resolved,
+    // compaction finishes, and the prompt is built; any earlier failure leaves
+    // existing history untouched.
     await prisma.$transaction(async (tx) => {
       if (!existingConv) {
         await tx.conversation.create({
-          data: { id: body.conversationId, userId },
+          data: { id: body.conversationId, userId, lastMessageAt: now },
         });
+      } else {
+        const stillExists = await tx.conversation.findUnique({
+          where: { id: body.conversationId },
+          select: { id: true },
+        });
+        if (!stillExists) {
+          throw new ConversationDeletedError();
+        }
       }
 
       // Expire any stale "streaming" placeholders older than 10 minutes (I6)
@@ -582,6 +767,14 @@ export async function POST(req: NextRequest): Promise<Response> {
       });
 
       if (body.action === "edit") {
+        // Explicit delete because targetMessage is updated in place rather than
+        // deleted, so cascade alone would not remove compactions ending on it.
+        await tx.conversationCompaction.deleteMany({
+          where: {
+            conversationId: body.conversationId,
+            throughMessage: { seq: { gte: targetMessage!.seq } },
+          },
+        });
         await tx.conversationMessage.deleteMany({
           where: {
             conversationId: body.conversationId,
@@ -601,6 +794,12 @@ export async function POST(req: NextRequest): Promise<Response> {
           data: { parts: body.message.parts, status: "complete", error: null },
         });
       } else if (body.action === "regenerate") {
+        await tx.conversationCompaction.deleteMany({
+          where: {
+            conversationId: body.conversationId,
+            throughMessage: { seq: { gte: targetMessage!.seq } },
+          },
+        });
         await tx.conversationMessage.deleteMany({
           where: {
             conversationId: body.conversationId,
@@ -616,6 +815,23 @@ export async function POST(req: NextRequest): Promise<Response> {
             role: "user",
             parts: body.message.parts,
             status: "complete",
+          },
+        });
+      }
+
+      if (newCompaction) {
+        await tx.conversationCompaction.create({
+          data: {
+            conversationId: body.conversationId,
+            throughMessageId: newCompaction.throughMessageId,
+            summary: newCompaction.summary,
+            modelId: newCompaction.modelId,
+            modelLabel: newCompaction.modelLabel,
+            effort: newCompaction.effort,
+            inputTokens: newCompaction.inputTokens,
+            outputTokens: newCompaction.outputTokens,
+            reasoningTokens: newCompaction.reasoningTokens,
+            createdAt: now,
           },
         });
       }
@@ -644,6 +860,7 @@ export async function POST(req: NextRequest): Promise<Response> {
             url: s.url,
             sourceName: s.sourceName,
             content: s.content,
+            estimatedTokens: s.estimatedTokens,
           })),
         });
       }
@@ -661,21 +878,15 @@ export async function POST(req: NextRequest): Promise<Response> {
           effort: resolved.effort,
           omittedTurns,
           truncatedItemIds,
+          createdAt: now,
         },
       });
 
       await tx.conversation.update({
         where: { id: body.conversationId },
-        data: { lastMessageAt: new Date() },
+        data: { lastMessageAt: now },
       });
     });
-
-    const maxOutputTokens = outputTokenLimit(
-      resolved.effectiveKind,
-      Math.min(reserveOutputTokens(resolved.record.maxOutput), 8192),
-      resolved.effort,
-      resolved.record.maxOutput
-    );
 
     const result = streamText({
       model: resolved.model,
@@ -736,6 +947,9 @@ export async function POST(req: NextRequest): Promise<Response> {
 
     return createUIMessageStreamResponse({ stream: uiStream });
   } catch (err) {
+    if (err instanceof ConversationDeletedError) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
     console.error("[Chat] Error starting generation:", err);
     const msg = err instanceof Error ? err.message : "Failed to start conversation";
     return NextResponse.json({ error: msg }, { status: 500 });
