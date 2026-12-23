@@ -83,7 +83,7 @@ export interface AssistantContextValue {
   attachPending: (article: CurrentArticleInfo) => void;
   removePending: (articleId: string) => void;
   clearPending: () => void;
-  startNewConversation: (attachCurrent?: boolean) => void;
+  startNewConversation: () => void;
   openConversation: (id: string) => void;
   openWithCurrentArticle: (article?: CurrentArticleInfo) => void;
   markConversationCreated: () => void;
@@ -103,7 +103,26 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const [activeConversationId, setActiveConversationId] = useState<string>(() => makeId());
   const [conversationKey, setConversationKey] = useState(0);
   const [isNewConversation, setIsNewConversation] = useState(true);
-  const [pendingAttachments, setPendingAttachments] = useState<CurrentArticleInfo[]>([]);
+  const [manualAttachments, setManualAttachments] = useState<CurrentArticleInfo[]>([]);
+  const [removedAutoIds, setRemovedAutoIds] = useState<Set<string>>(() => new Set());
+
+  // A new, unsent conversation automatically follows the current article unless
+  // the user removed that article's chip. Later turns only attach manually.
+  const pendingAttachments = useMemo(() => {
+    if (!isNewConversation) return manualAttachments;
+    return currentArticle && !removedAutoIds.has(currentArticle.id)
+      ? [currentArticle]
+      : [];
+  }, [isNewConversation, currentArticle, removedAutoIds, manualAttachments]);
+
+  const restoreAuto = useCallback((articleId: string) => {
+    setRemovedAutoIds((prev) => {
+      if (!prev.has(articleId)) return prev;
+      const next = new Set(prev);
+      next.delete(articleId);
+      return next;
+    });
+  }, []);
 
   const setOpen = useCallback((next: boolean) => {
     try {
@@ -128,36 +147,49 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     setOpen(!readOpenSnapshot());
   }, [setOpen]);
 
-  const attachPending = useCallback((article: CurrentArticleInfo) => {
-    setPendingAttachments((prev) =>
-      prev.some((a) => a.id === article.id) ? prev : [...prev, article]
-    );
-  }, []);
+  const attachPending = useCallback(
+    (article: CurrentArticleInfo) => {
+      if (isNewConversation) {
+        restoreAuto(article.id);
+        return;
+      }
+      setManualAttachments((prev) =>
+        prev.some((a) => a.id === article.id) ? prev : [...prev, article]
+      );
+    },
+    [isNewConversation, restoreAuto]
+  );
 
-  const removePending = useCallback((articleId: string) => {
-    setPendingAttachments((prev) => prev.filter((a) => a.id !== articleId));
-  }, []);
+  const removePending = useCallback(
+    (articleId: string) => {
+      if (isNewConversation) {
+        setRemovedAutoIds((prev) => new Set(prev).add(articleId));
+        return;
+      }
+      setManualAttachments((prev) => prev.filter((a) => a.id !== articleId));
+    },
+    [isNewConversation]
+  );
 
   const clearPending = useCallback(() => {
-    setPendingAttachments([]);
+    setManualAttachments([]);
   }, []);
 
-  const startNewConversation = useCallback(
-    (attachCurrent = true) => {
-      setActiveConversationId(makeId());
-      setIsNewConversation(true);
-      setConversationKey((k) => k + 1);
-      setView("chat");
-      setPendingAttachments(attachCurrent && currentArticle ? [currentArticle] : []);
-    },
-    [currentArticle]
-  );
+  const startNewConversation = useCallback(() => {
+    setActiveConversationId(makeId());
+    setIsNewConversation(true);
+    setConversationKey((k) => k + 1);
+    setView("chat");
+    setManualAttachments([]);
+    setRemovedAutoIds(new Set());
+  }, []);
 
   const openConversation = useCallback((id: string) => {
     setActiveConversationId(id);
     setIsNewConversation(false);
     setConversationKey((k) => k + 1);
-    setPendingAttachments([]);
+    setManualAttachments([]);
+    setRemovedAutoIds(new Set());
     setView("chat");
     setOpen(true);
   }, [setOpen]);
@@ -165,18 +197,14 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const openWithCurrentArticle = useCallback(
     (article?: CurrentArticleInfo) => {
       const target = article ?? currentArticle;
-      if (target) setCurrentArticle(target);
+      if (target) {
+        setCurrentArticle(target);
+        restoreAuto(target.id);
+      }
       setView("chat");
       setOpen(true);
-      if (isNewConversation) {
-        if (target) {
-          setPendingAttachments((prev) =>
-            prev.some((a) => a.id === target.id) ? prev : [...prev, target]
-          );
-        }
-      }
     },
-    [currentArticle, isNewConversation, setOpen]
+    [currentArticle, restoreAuto, setOpen]
   );
 
   const markConversationCreated = useCallback(() => {
