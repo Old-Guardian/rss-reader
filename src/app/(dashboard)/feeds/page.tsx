@@ -78,6 +78,7 @@ function FeedsContent() {
   const saved = searchParams.get("saved") === "1";
   const urlQuery = searchParams.get("q") || "";
   const urlFilter = searchParams.get("filter") || "";
+  const articleIdParam = searchParams.get("articleId") || "";
 
   const [articles, setArticles] = useState<ArticleWithFeed[]>([]);
   const [loading, setLoading] = useState(true);
@@ -105,6 +106,7 @@ function FeedsContent() {
 
   const [selectedArticle, setSelectedArticle] =
     useState<ArticleWithFeed | null>(null);
+  const [articleNotFound, setArticleNotFound] = useState(false);
   const [mobileShowArticle, setMobileShowArticle] = useState(false);
   const [showHelpModal, setShowHelpModal] = useState(false);
   const [showDigest, setShowDigest] = useState(false);
@@ -187,19 +189,66 @@ function FeedsContent() {
   // — the fetch effect below reacts to the resulting state/dependency change).
   // Reset view when nav params change; seed the search box from the URL's ?q=
   // so saved-search links apply their query automatically.
+  const articleIdParamRef = useRef(articleIdParam);
+  useEffect(() => {
+    articleIdParamRef.current = articleIdParam;
+  }, [articleIdParam]);
+
   useEffect(() => {
     // A pending debounced search from the previous view must not apply here.
     if (searchTimeout.current) clearTimeout(searchTimeout.current);
     setPage(1);
     setUnreadSince(new Date().toISOString());
-    setSelectedArticle(null);
-    setMobileShowArticle(false);
+    if (!articleIdParamRef.current) {
+      setSelectedArticle(null);
+      setArticleNotFound(false);
+      setMobileShowArticle(false);
+    }
     setSearchQuery(urlQuery);
     setSearchInput(urlQuery);
     // Seed the filter from the URL too, so saved-search links that carry a
     // Today/Unread filter apply it (they persist ?filter=).
     setActiveFilter(urlFilter === "today" || urlFilter === "unread" ? urlFilter : "");
   }, [feedId, categoryId, tagId, saved, urlQuery, urlFilter]);
+
+  const openArticleById = useCallback(async (id: string) => {
+    if (!id) return;
+    setArticleNotFound(false);
+    try {
+      const res = await fetch(`/api/articles/${encodeURIComponent(id)}`);
+      if (res.status === 404) {
+        setSelectedArticle(null);
+        setArticleNotFound(true);
+        setMobileShowArticle(true);
+        return;
+      }
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json?.data) {
+        setSelectedArticle(json.data);
+        setArticleNotFound(false);
+        setMobileShowArticle(true);
+      }
+    } catch {
+      /* ignore transient fetch failure */
+    }
+  }, []);
+
+  // Support deep-linking directly to any article (ordinary or saved link) via
+  // /feeds?articleId=... while keeping the current list and assistant open.
+  useEffect(() => {
+    if (!articleIdParam) return;
+    void openArticleById(articleIdParam);
+  }, [articleIdParam, openArticleById]);
+
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const id = (e as CustomEvent<{ articleId?: string }>).detail?.articleId;
+      if (id) void openArticleById(id);
+    };
+    window.addEventListener("feed:open-article", handler);
+    return () => window.removeEventListener("feed:open-article", handler);
+  }, [openArticleById]);
 
   // Only the Unread view depends on the snapshot instant.
   const unreadKey = activeFilter === "unread" ? unreadSince : "";
@@ -886,10 +935,10 @@ function FeedsContent() {
             !mobileShowArticle ? "hidden md:flex" : "flex"
           )}>
             {/* Mobile back button */}
-            {selectedArticle && (
+            {(selectedArticle || articleNotFound) && (
               <button
                 className="flex min-h-11 items-center gap-2 border-b border-border bg-background px-4 text-sm font-medium text-muted-foreground hover:text-foreground md:hidden"
-                onClick={() => setMobileShowArticle(false)}
+                onClick={() => { setMobileShowArticle(false); setArticleNotFound(false); }}
               >
                 <ArrowLeft size={17} />
                 {title}
@@ -898,13 +947,27 @@ function FeedsContent() {
             {selectedArticle ? (
               <ArticlePanel
                 article={selectedArticle}
-                onClose={() => { setSelectedArticle(null); setMobileShowArticle(false); }}
+                onClose={() => { setSelectedArticle(null); setArticleNotFound(false); setMobileShowArticle(false); }}
                 onBookmarkToggle={handleBookmarkToggle}
                 bookmarked={
                   articles.find((a) => a.id === selectedArticle.id)?.isBookmarked ??
                   !!selectedArticle.isBookmarked
                 }
               />
+            ) : articleNotFound ? (
+              <div className="flex flex-1 items-center justify-center p-6">
+                <div className="space-y-2 text-center">
+                  <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-border bg-card">
+                    <Rss className="h-6 w-6 text-muted-foreground" aria-hidden />
+                  </div>
+                  <p className="text-[15px] font-medium text-foreground">
+                    Original deleted
+                  </p>
+                  <p className="text-[13px] text-muted-foreground">
+                    This article is no longer in your library.
+                  </p>
+                </div>
+              </div>
             ) : (
               <div className="flex flex-1 items-center justify-center">
                 <div className="space-y-3 text-center">
