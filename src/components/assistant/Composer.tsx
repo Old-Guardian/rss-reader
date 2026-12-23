@@ -358,6 +358,7 @@ export function Composer({
         title: result.title,
         url: result.url || null,
         sourceName: result.sourceName,
+        estimatedTokens: result.estimatedTokens,
       };
       const key =
         chips.find((c) => c.articleId === result.id)?.key ?? `article:${result.id}`;

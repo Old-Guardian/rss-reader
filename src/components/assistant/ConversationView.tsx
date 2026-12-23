@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { AlertTriangle, Loader2, Paperclip } from "lucide-react";
@@ -12,8 +12,17 @@ import {
   resolveEffort,
   type EffortLevel,
 } from "@/lib/ai/effort";
+import {
+  buildConversationInstructions,
+  estimateNextRequestTokens,
+  extractTextFromParts,
+  planCompactionRange,
+  type BudgetMessage,
+} from "@/lib/ai/conversation/budget";
 import { useAssistant } from "./AssistantProvider";
+import { CompactionDivider } from "./CompactionDivider";
 import { Composer, type ComposerChip } from "./Composer";
+import { ContextUsageMeter } from "./ContextUsageMeter";
 import { MessageBubble } from "./MessageBubble";
 import {
   MAX_ATTACHED_ARTICLES,
@@ -22,13 +31,18 @@ import {
   type ChatModelDTO,
   type ChatModelsData,
   type ContextItemDTO,
+  type ConversationActivityDTO,
+  type ConversationCompactionDTO,
   type ConversationDetailDTO,
   type ConversationMessageDTO,
   type CurrentArticleInfo,
+  type PendingChatRequestDTO,
 } from "./types";
 
 const STOP_RETRY_ATTEMPTS = 6;
 const STOP_RETRY_DELAY_MS = 200;
+const ACTIVITY_POLL_MS = 1500;
+const SERVER_POLL_MS = 2500;
 
 function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
   const parts: AssistantUIMessage["parts"] = [];
@@ -47,6 +61,8 @@ function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
     role: m.role,
     parts,
     metadata: {
+      seq: m.seq,
+      createdAt: m.createdAt,
       modelId: m.modelId,
       modelLabel: m.modelLabel,
       effort: m.effort,
@@ -98,10 +114,18 @@ export function ConversationView({
 
   const [input, setInput] = useState("");
   const [contextItems, setContextItems] = useState<ContextItemDTO[]>([]);
+  const [compaction, setCompaction] = useState<ConversationCompactionDTO | null>(
+    null
+  );
+  const [serverActivity, setServerActivity] =
+    useState<ConversationActivityDTO | null>(null);
+  const [manualCompacting, setManualCompacting] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(!isNew);
   const [historyReady, setHistoryReady] = useState(isNew);
   const [dbStreaming, setDbStreaming] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [suppressError, setSuppressError] = useState(false);
+  const [popoverOpen, setPopoverOpen] = useState(false);
   const [chatModels, setChatModels] = useState<ChatModelsData | null>(null);
   const [modelsLoaded, setModelsLoaded] = useState(false);
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
@@ -128,14 +152,35 @@ export function ConversationView({
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const mentionMenuOpenRef = useRef(false);
+  const popoverOpenRef = useRef(false);
+  const inputRef = useRef(input);
+  const contextItemsRef = useRef(contextItems);
+
+  useEffect(() => {
+    inputRef.current = input;
+  }, [input]);
+
+  useEffect(() => {
+    contextItemsRef.current = contextItems;
+  }, [contextItems]);
+
   const handleMentionMenuOpenChange = useCallback((open: boolean) => {
     mentionMenuOpenRef.current = open;
   }, []);
 
+  const handlePopoverOpenChange = useCallback((open: boolean) => {
+    popoverOpenRef.current = open;
+    setPopoverOpen(open);
+  }, []);
+
   // Set per send/edit/regenerate: which request is in flight and whether the
-  // server accepted it (started a reply).
+  // server accepted it (started a reply), cancelled it during compaction, or
+  // continued after a lost HTTP response.
   const sendAcceptedRef = useRef(false);
+  const cancelledResponseRef = useRef(false);
+  const lostResponseAdoptedRef = useRef(false);
   const requestKindRef = useRef<"send" | "edit" | "regenerate">("send");
+  const requestMetaRef = useRef<{ messageId: string; text: string } | null>(null);
 
   const finishEdit = useCallback(() => {
     const saved = savedDraftRef.current;
@@ -154,9 +199,32 @@ export function ConversationView({
       const res = await fetch(`/api/conversations/${conversationId}`);
       if (!res.ok) return;
       const json = await res.json();
-      if (json?.data) setContextItems(json.data.contextItems);
+      if (json?.data) {
+        setContextItems(json.data.contextItems);
+        setCompaction(json.data.compaction ?? null);
+        setServerActivity(json.data.activity ?? null);
+      }
     } catch {
       /* loadConversation runs once the reply finishes */
+    }
+  }, [conversationId]);
+
+  // Poll only activity while a local send/edit/regenerate POST is still pending;
+  // do NOT call setMessages because useChat owns the optimistic message.
+  const pollActivityOnly = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/conversations/${conversationId}`);
+      if (!res.ok) return;
+      const json = await res.json().catch(() => null);
+      const conv = json?.data as ConversationDetailDTO | undefined;
+      if (!conv) return;
+      setServerActivity(conv.activity ?? null);
+      if (conv.activity?.phase !== "compacting") {
+        setContextItems(conv.contextItems);
+        setCompaction(conv.compaction ?? null);
+      }
+    } catch {
+      /* ignore transient polling failures */
     }
   }, [conversationId]);
 
@@ -173,13 +241,81 @@ export function ConversationView({
     }
   }, [markConversationCreated, clearPending, finishEdit, refreshContextItems]);
 
+  const adoptIfServerHasProgress = useCallback(async (): Promise<boolean> => {
+    try {
+      const checkRes = await fetch(`/api/conversations/${conversationId}`);
+      if (!checkRes.ok) return false;
+      const json = await checkRes.json().catch(() => null);
+      const conv = json?.data as ConversationDetailDTO | undefined;
+      if (!conv) return false;
+
+      const meta = requestMetaRef.current;
+      const kind = requestKindRef.current;
+      const hasActivity = Boolean(conv.activity);
+      const hasStreamingMsg = conv.messages.some((m) => m.status === "streaming");
+      const messageSaved =
+        meta !== null &&
+        ((kind === "send" && conv.messages.some((m) => m.id === meta.messageId)) ||
+          (kind === "edit" &&
+            conv.messages.some(
+              (m) =>
+                m.id === meta.messageId &&
+                m.role === "user" &&
+                extractTextFromParts(m.parts) === meta.text
+            )) ||
+          (kind === "regenerate" &&
+            (hasStreamingMsg || !conv.messages.some((m) => m.id === meta.messageId))));
+
+      if (hasActivity || hasStreamingMsg || messageSaved) {
+        lostResponseAdoptedRef.current = true;
+        setSuppressError(true);
+        setServerActivity(conv.activity ?? null);
+        setDbStreaming(hasStreamingMsg);
+        setContextItems(conv.contextItems);
+        setCompaction(conv.compaction ?? null);
+        acceptSend();
+        return true;
+      }
+    } catch {
+      /* unable to check server state; fall back to normal rejection */
+    }
+    return false;
+  }, [conversationId, acceptSend]);
+
   const transport = useMemo(
     () =>
       new DefaultChatTransport<AssistantUIMessage>({
         api: "/api/chat",
         fetch: async (url, init) => {
-          const res = await fetch(url, init);
-          if (res.ok) acceptSend();
+          let res: Response;
+          try {
+            res = await fetch(url, init);
+          } catch (err) {
+            if (!cancelledResponseRef.current) {
+              await adoptIfServerHasProgress();
+            }
+            throw err;
+          }
+          if (res.ok) {
+            acceptSend();
+            return res;
+          }
+          const contentType = res.headers.get("content-type") ?? "";
+          if (contentType.includes("application/json")) {
+            const json = await res.clone().json().catch(() => null);
+            if (json && typeof json.error === "string") {
+              if (json.code === "compaction_cancelled") {
+                cancelledResponseRef.current = true;
+                setSuppressError(true);
+              }
+              return res;
+            }
+          }
+          // Non-JSON error (e.g. proxy timeout HTML): verify server state
+          // before returning the draft to the user.
+          if (!cancelledResponseRef.current) {
+            await adoptIfServerHasProgress();
+          }
           return res;
         },
         // Attachments and model choice travel in the per-send `body` option:
@@ -267,7 +403,7 @@ export function ConversationView({
           };
         },
       }),
-    [conversationId, acceptSend]
+    [conversationId, acceptSend, adoptIfServerHasProgress]
   );
 
   const {
@@ -283,18 +419,23 @@ export function ConversationView({
     id: conversationId,
     transport,
     onFinish: () => {
-      // Refresh metadata/context items from server once finished
+      // Refresh metadata/context items/compaction from server once finished
       void loadConversation(false);
     },
     onError: (err) => {
+      if (cancelledResponseRef.current || lostResponseAdoptedRef.current) return;
       toast.error(err.message || "AI request failed");
     },
   });
 
   const statusRef = useRef(status);
+  const messagesRef = useRef(messages);
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
 
   const loadConversation = useCallback(
     async (showLoader: boolean) => {
@@ -309,9 +450,15 @@ export function ConversationView({
         const conv = json.data as ConversationDetailDTO | undefined;
         if (!conv) return;
 
+        const hasStreaming = conv.messages.some((m) => m.status === "streaming");
         setContextItems(conv.contextItems);
+        setCompaction(conv.compaction ?? null);
+        setServerActivity(conv.activity ?? null);
         setMessages(conv.messages.map(dtoToUIMessage));
-        setDbStreaming(conv.messages.some((m) => m.status === "streaming"));
+        setDbStreaming(hasStreaming);
+        if (!conv.activity && !hasStreaming) {
+          setManualCompacting(false);
+        }
         if (showLoader) {
           const lastAssistant = [...conv.messages]
             .reverse()
@@ -443,22 +590,44 @@ export function ConversationView({
     [modelById, selectedEffort]
   );
 
-  // Poll every 3 seconds when a message is still streaming on the server
+  // Poll only `activity` while a local send/edit/regenerate POST is pending so
+  // "Compacting…" displays without overwriting useChat's optimistic message.
   useEffect(() => {
-    if (!dbStreaming || status === "streaming" || status === "submitted") return;
+    if (status !== "submitted" || sendAcceptedRef.current) return;
+    const initial = setTimeout(() => {
+      if (!sendAcceptedRef.current) void pollActivityOnly();
+    }, 400);
+    const timer = setInterval(() => {
+      if (!sendAcceptedRef.current) void pollActivityOnly();
+    }, ACTIVITY_POLL_MS);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(timer);
+    };
+  }, [status, pollActivityOnly]);
+
+  // Poll the full conversation when the server is compacting or streaming and
+  // no local useChat stream is active (reopened tab, manual compact, lost response).
+  useEffect(() => {
+    const serverBusy = dbStreaming || serverActivity !== null || manualCompacting;
+    if (!serverBusy || status === "streaming" || status === "submitted") return;
     const timer = setInterval(() => {
       void loadConversation(false);
-    }, 3000);
+    }, SERVER_POLL_MS);
     return () => clearInterval(timer);
-  }, [dbStreaming, status, loadConversation]);
+  }, [dbStreaming, serverActivity, manualCompacting, status, loadConversation]);
 
   // Scroll to bottom when messages change
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, status]);
 
+  const isCompacting = serverActivity?.phase === "compacting" || manualCompacting;
   const isBusy =
-    status === "submitted" || status === "streaming" || dbStreaming;
+    status === "submitted" ||
+    status === "streaming" ||
+    dbStreaming ||
+    isCompacting;
 
   const isArticleAttached = useMemo(() => {
     if (!currentArticle) return true;
@@ -490,10 +659,83 @@ export function ConversationView({
     return new Set(latestAssistant?.metadata?.truncatedItemIds ?? []);
   }, [messages]);
 
+  const budgetMessages = useMemo<BudgetMessage[]>(() => {
+    let nextSeq = 1;
+    return messages.map((m) => {
+      const seq = typeof m.metadata?.seq === "number" ? m.metadata.seq : nextSeq;
+      nextSeq = seq + 1;
+      return {
+        id: m.id,
+        seq,
+        role: m.role === "assistant" ? "assistant" : "user",
+        status: m.metadata?.status,
+        parts: m.parts,
+        modelId: m.metadata?.modelId ?? null,
+        inputTokens: m.metadata?.inputTokens ?? null,
+        omittedTurns: m.metadata?.omittedTurns ?? 0,
+        truncatedItemIds: m.metadata?.truncatedItemIds ?? [],
+        createdAt: m.metadata?.createdAt ?? new Date(0).toISOString(),
+      };
+    });
+  }, [messages]);
+
   const editKeptItems = useMemo(
     () => editSourceItems.filter((item) => editKeptIds.has(item.id)),
     [editSourceItems, editKeptIds]
   );
+
+  const meterEstimate = useMemo(() => {
+    if (!selectedModel) return null;
+    const instructions = buildConversationInstructions("en");
+    const activePending = editingMessageId
+      ? editNewAttachments
+      : pendingAttachments;
+    return estimateNextRequestTokens({
+      model: {
+        contextLength: selectedModel.contextLength,
+        maxOutput: selectedModel.maxOutput,
+        providerKind: selectedModel.effectiveKind,
+        effort: selectedEffort,
+      },
+      selectedModelId: selectedModel.id,
+      instructions,
+      messages: budgetMessages,
+      contextItems: contextItems.map((i) => ({
+        id: i.id,
+        messageId: i.messageId,
+        estimatedTokens: i.estimatedTokens ?? 0,
+      })),
+      pendingItems: activePending.map((a) => ({
+        id: a.id,
+        estimatedTokens: a.estimatedTokens ?? 0,
+      })),
+      effectiveCompaction: compaction,
+      draftText: input,
+      mode: editingMessageId ? "edit" : "send",
+      targetMessageId: editingMessageId,
+      editKeptItemIds: editingMessageId ? editKeptIds : null,
+    });
+  }, [
+    selectedModel,
+    selectedEffort,
+    editingMessageId,
+    editNewAttachments,
+    pendingAttachments,
+    budgetMessages,
+    contextItems,
+    compaction,
+    input,
+    editKeptIds,
+  ]);
+
+  const canCompact = useMemo(() => {
+    if (!selectedModel || editingMessageId !== null) return false;
+    return planCompactionRange({
+      messages: budgetMessages,
+      effectiveCompaction: compaction,
+      contextLength: selectedModel.contextLength,
+    }).canCompact;
+  }, [selectedModel, editingMessageId, budgetMessages, compaction]);
 
   const composerChips = useMemo<ComposerChip[]>(() => {
     if (editingMessageId) {
@@ -640,12 +882,16 @@ export function ConversationView({
       if (!trimmed || isBusy) return;
 
       clearError();
+      setSuppressError(false);
       setInput("");
 
       const attachArticleIds = pendingAttachments.map((a) => a.id);
       const messageId = crypto.randomUUID?.() ?? `msg-${Date.now()}`;
       sendAcceptedRef.current = false;
+      cancelledResponseRef.current = false;
+      lostResponseAdoptedRef.current = false;
       requestKindRef.current = "send";
+      requestMetaRef.current = { messageId, text: trimmed };
 
       try {
         await sendMessage(
@@ -658,19 +904,25 @@ export function ConversationView({
             },
           }
         );
-        // A rejected send saved nothing: give the text back (the attachments
-        // are still pending) so it can be sent again, e.g. with another model.
+        // A rejected or compaction-cancelled send saved nothing: give the text
+        // back (the attachments are still pending) so it can be sent again.
         if (!sendAcceptedRef.current) {
           setMessages((prev) => prev.filter((m) => m.id !== messageId));
           setInput((current) => current || trimmed);
           return;
         }
         // After sending completes (or starts), sync contextItems if attachments were sent
-        if (attachArticleIds.length > 0) {
+        if (attachArticleIds.length > 0 || lostResponseAdoptedRef.current) {
           void loadConversation(false);
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Failed to send message");
+        if (!sendAcceptedRef.current) {
+          setMessages((prev) => prev.filter((m) => m.id !== messageId));
+          setInput((current) => current || trimmed);
+        }
+        if (!cancelledResponseRef.current && !lostResponseAdoptedRef.current) {
+          toast.error(err instanceof Error ? err.message : "Failed to send message");
+        }
       }
     },
     [
@@ -691,12 +943,16 @@ export function ConversationView({
       if (!trimmed || isBusy || !editingMessageId) return;
 
       clearError();
+      setSuppressError(false);
       const targetId = editingMessageId;
       const snapshot = cloneMessages(messages);
       const keepContextItemIds = [...editKeptIds];
       const attachArticleIds = editNewAttachments.map((a) => a.id);
       sendAcceptedRef.current = false;
+      cancelledResponseRef.current = false;
+      lostResponseAdoptedRef.current = false;
       requestKindRef.current = "edit";
+      requestMetaRef.current = { messageId: targetId, text: trimmed };
 
       try {
         await sendMessage(
@@ -725,7 +981,9 @@ export function ConversationView({
         void loadConversation(false);
       } catch (err) {
         if (!sendAcceptedRef.current) setMessages(snapshot);
-        toast.error(err instanceof Error ? err.message : "Failed to edit message");
+        if (!cancelledResponseRef.current && !lostResponseAdoptedRef.current) {
+          toast.error(err instanceof Error ? err.message : "Failed to edit message");
+        }
       }
     },
     [
@@ -747,9 +1005,13 @@ export function ConversationView({
     async (targetMessage: AssistantUIMessage) => {
       if (isBusy) return;
       clearError();
+      setSuppressError(false);
       const snapshot = cloneMessages(messages);
       sendAcceptedRef.current = false;
+      cancelledResponseRef.current = false;
+      lostResponseAdoptedRef.current = false;
       requestKindRef.current = "regenerate";
+      requestMetaRef.current = { messageId: targetMessage.id, text: "" };
 
       try {
         await regenerate({
@@ -768,9 +1030,11 @@ export function ConversationView({
         void loadConversation(false);
       } catch (err) {
         if (!sendAcceptedRef.current) setMessages(snapshot);
-        toast.error(
-          err instanceof Error ? err.message : "Failed to regenerate reply"
-        );
+        if (!cancelledResponseRef.current && !lostResponseAdoptedRef.current) {
+          toast.error(
+            err instanceof Error ? err.message : "Failed to regenerate reply"
+          );
+        }
       }
     },
     [
@@ -784,6 +1048,76 @@ export function ConversationView({
       selectedEffort,
     ]
   );
+
+  const handleCompactNow = useCallback(async () => {
+    if (isBusy || editingMessageId !== null || !canCompact) return;
+    setManualCompacting(true);
+    let keepPolling = false;
+    try {
+      const res = await fetch(`/api/conversations/${conversationId}/compact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(selectedModelId ? { modelId: selectedModelId } : {}),
+          ...(selectedEffort ? { effort: selectedEffort } : {}),
+        }),
+      });
+      if (res.ok) {
+        toast.success("Earlier messages compacted");
+        await loadConversation(false);
+        return;
+      }
+      const contentType = res.headers.get("content-type") ?? "";
+      if (contentType.includes("application/json")) {
+        const json = await res.json().catch(() => null);
+        if (json?.code === "compaction_cancelled") return;
+        toast.error(
+          typeof json?.error === "string"
+            ? json.error
+            : "Failed to compact conversation"
+        );
+        return;
+      }
+      // Proxy timeout / non-JSON response: check whether compaction is still active.
+      const checkRes = await fetch(`/api/conversations/${conversationId}`).catch(
+        () => null
+      );
+      const checkJson = checkRes?.ok
+        ? await checkRes.json().catch(() => null)
+        : null;
+      const conv = checkJson?.data as ConversationDetailDTO | undefined;
+      if (conv?.activity?.phase === "compacting") {
+        setServerActivity(conv.activity);
+        keepPolling = true;
+        return;
+      }
+      toast.error("Failed to compact conversation");
+    } catch {
+      const checkRes = await fetch(`/api/conversations/${conversationId}`).catch(
+        () => null
+      );
+      const checkJson = checkRes?.ok
+        ? await checkRes.json().catch(() => null)
+        : null;
+      const conv = checkJson?.data as ConversationDetailDTO | undefined;
+      if (conv?.activity?.phase === "compacting") {
+        setServerActivity(conv.activity);
+        keepPolling = true;
+        return;
+      }
+      toast.error("Failed to compact conversation");
+    } finally {
+      if (!keepPolling) setManualCompacting(false);
+    }
+  }, [
+    isBusy,
+    editingMessageId,
+    canCompact,
+    conversationId,
+    selectedModelId,
+    selectedEffort,
+    loadConversation,
+  ]);
 
   const startEdit = useCallback(
     (targetMessage: AssistantUIMessage) => {
@@ -804,6 +1138,45 @@ export function ConversationView({
       setInput(getMessageText(targetMessage));
     },
     [isBusy, messages, contextItems, input]
+  );
+
+  const restorePendingFromStop = useCallback(
+    (pending: PendingChatRequestDTO) => {
+      // Never overwrite a draft the user has already started typing.
+      if (inputRef.current.trim().length > 0) return;
+
+      if (pending.action === "send") {
+        setInput(pending.text);
+        const existingArticleIds = new Set(
+          contextItemsRef.current
+            .map((i) => i.articleId)
+            .filter((id): id is string => Boolean(id))
+        );
+        for (const article of pending.attachArticles) {
+          if (!existingArticleIds.has(article.id)) {
+            attachPending(article, true);
+          }
+        }
+        return;
+      }
+
+      if (pending.action === "edit" && pending.targetMessageId) {
+        const currentMessages = messagesRef.current;
+        const firstUserId =
+          currentMessages.find((m) => m.role === "user")?.id ?? null;
+        const ownedItems = contextItemsRef.current.filter((item) => {
+          const ownerId = item.messageId ?? firstUserId;
+          return ownerId === pending.targetMessageId;
+        });
+        savedDraftRef.current = { input: inputRef.current };
+        setEditingMessageId(pending.targetMessageId);
+        setEditSourceItems(ownedItems);
+        setEditKeptIds(new Set(pending.keepContextItemIds));
+        setEditNewAttachments(pending.attachArticles);
+        setInput(pending.text);
+      }
+    },
+    [attachPending]
   );
 
   const runAction = useCallback(
@@ -844,10 +1217,13 @@ export function ConversationView({
     // Retry briefly while the local stream is still submitting/streaming.
     const isLocalStreaming = () =>
       statusRef.current === "submitted" || statusRef.current === "streaming";
-    const attempts = isLocalStreaming() ? STOP_RETRY_ATTEMPTS : 1;
+    const wasLocalPending = isLocalStreaming();
+    const attempts = wasLocalPending ? STOP_RETRY_ATTEMPTS : 1;
     try {
       let failure: string | null = null;
       let pendingError: string | null = null;
+      let wasCancelled = false;
+      let cancelledPending: PendingChatRequestDTO | null = null;
       for (let attempt = 0; attempt < attempts; attempt++) {
         let retryable = false;
         try {
@@ -869,10 +1245,17 @@ export function ConversationView({
               break;
             }
           } else if (json?.data?.stopped) {
-            // The turn was saved even if its response never reached us.
-            if (isLocalStreaming()) acceptSend();
+            if (json.data.cancelled) {
+              wasCancelled = true;
+              cancelledPending =
+                (json.data.pending as PendingChatRequestDTO | null) ?? null;
+            } else if (isLocalStreaming()) {
+              // The turn was saved even if its response never reached us.
+              acceptSend();
+            }
             break;
           } else {
+            if (cancelledResponseRef.current) break;
             pendingError = null;
             retryable = true;
           }
@@ -893,22 +1276,41 @@ export function ConversationView({
           setTimeout(resolve, STOP_RETRY_DELAY_MS)
         );
       }
+      if (wasCancelled) {
+        cancelledResponseRef.current = true;
+        setSuppressError(true);
+        setServerActivity(null);
+        setManualCompacting(false);
+        if (!wasLocalPending && cancelledPending) {
+          restorePendingFromStop(cancelledPending);
+        }
+        stop();
+        await loadConversation(false);
+        return;
+      }
       if (failure) toast.error(failure);
       stop();
       await loadConversation(false);
     } finally {
       setStopping(false);
     }
-  }, [stopping, conversationId, stop, loadConversation, acceptSend]);
+  }, [
+    stopping,
+    conversationId,
+    stop,
+    loadConversation,
+    acceptSend,
+    restorePendingFromStop,
+  ]);
 
-  // Escape stops a running generation when focus is inside the assistant panel,
-  // without blurring fields, closing the mobile sheet, or closing the article.
-  // An open @ mention menu owns Escape first.
+  // Escape stops a running generation or compaction when focus is inside the
+  // assistant panel, without blurring fields, closing the mobile sheet, or
+  // closing the article. An open @ mention menu or meter popover owns Escape first.
   useEffect(() => {
     if (!isBusy) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
-      if (mentionMenuOpenRef.current) return;
+      if (mentionMenuOpenRef.current || popoverOpenRef.current) return;
       const panel = document.querySelector("[data-assistant-panel]");
       if (!panel) return;
       const target = event.target instanceof Node ? event.target : null;
@@ -935,12 +1337,24 @@ export function ConversationView({
   }
 
   const isEditing = editingMessageId !== null;
+  const reopenedPendingSend =
+    status !== "submitted" &&
+    serverActivity?.phase === "compacting" &&
+    serverActivity.pending?.action === "send" &&
+    !(
+      messages.length > 0 &&
+      messages[messages.length - 1].role === "user" &&
+      getMessageText(messages[messages.length - 1]) ===
+        serverActivity.pending.text
+    )
+      ? serverActivity.pending
+      : null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Message list */}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4">
-        {messages.length === 0 ? (
+        {messages.length === 0 && !reopenedPendingSend ? (
           <div className="flex h-full flex-col items-center justify-center gap-4 px-2 text-center">
             <div className="space-y-1">
               <p className="text-sm font-medium text-foreground">
@@ -976,37 +1390,79 @@ export function ConversationView({
                   ? contextItemsByMessage.get(msg.id) ?? []
                   : undefined;
               return (
-                <MessageBubble
-                  key={msg.id}
-                  message={msg}
-                  reasoningStyle={model?.reasoningStyle ?? null}
-                  contextItems={items}
-                  truncatedItemIds={truncatedItemIds}
-                  disabled={isBusy || isEditing}
-                  onEdit={
-                    msg.role === "user"
-                      ? () => startEdit(msg)
-                      : undefined
-                  }
-                  onRegenerate={
-                    msg.role === "assistant"
-                      ? () =>
-                          requestAction({
-                            kind: "regenerate",
-                            messageId: msg.id,
-                          })
-                      : undefined
-                  }
-                />
+                <Fragment key={msg.id}>
+                  <MessageBubble
+                    message={msg}
+                    reasoningStyle={model?.reasoningStyle ?? null}
+                    contextItems={items}
+                    truncatedItemIds={truncatedItemIds}
+                    disabled={isBusy || isEditing}
+                    onEdit={
+                      msg.role === "user"
+                        ? () => startEdit(msg)
+                        : undefined
+                    }
+                    onRegenerate={
+                      msg.role === "assistant"
+                        ? () =>
+                            requestAction({
+                              kind: "regenerate",
+                              messageId: msg.id,
+                            })
+                        : undefined
+                    }
+                  />
+                  {compaction && compaction.throughMessageId === msg.id && (
+                    <CompactionDivider compaction={compaction} />
+                  )}
+                </Fragment>
               );
             })}
-            {(status === "submitted" || (dbStreaming && status === "ready")) && (
-              <div className="flex items-center gap-2 px-1 text-xs text-muted-foreground" role="status">
-                <Loader2 size={13} className="animate-spin text-primary" aria-hidden />
-                Generating…
+            {reopenedPendingSend && (
+              <div className="flex flex-col items-end gap-1">
+                <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-primary/80 px-3.5 py-2 text-[13px] leading-relaxed text-primary-foreground">
+                  {reopenedPendingSend.text}
+                </div>
+                {reopenedPendingSend.attachArticles.length > 0 && (
+                  <div className="flex max-w-[92%] flex-wrap justify-end gap-1">
+                    {reopenedPendingSend.attachArticles.map((article) => (
+                      <span
+                        key={article.id}
+                        className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/50 px-2 py-0.5 text-[11px] text-foreground"
+                        title={article.title}
+                      >
+                        <Paperclip
+                          size={11}
+                          className="shrink-0 text-primary"
+                          aria-hidden
+                        />
+                        <span className="truncate">{article.title}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
-            {error && (
+            {isCompacting ? (
+              <div
+                className="flex items-center gap-2 px-1 text-xs text-muted-foreground"
+                role="status"
+              >
+                <Loader2 size={13} className="animate-spin text-primary" aria-hidden />
+                Compacting…
+              </div>
+            ) : (
+              (status === "submitted" || (dbStreaming && status !== "streaming")) && (
+                <div
+                  className="flex items-center gap-2 px-1 text-xs text-muted-foreground"
+                  role="status"
+                >
+                  <Loader2 size={13} className="animate-spin text-primary" aria-hidden />
+                  Generating…
+                </div>
+              )
+            )}
+            {error && !suppressError && (
               <div className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
                 <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden />
                 <span className="min-w-0 break-words">{error.message}</span>
@@ -1043,7 +1499,7 @@ export function ConversationView({
                   aria-label="Model"
                   value={selectedModel.id}
                   onChange={(e) => handleModelChange(e.target.value)}
-                  className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
+                  className="h-7 min-w-[110px] flex-1 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
                 >
                   {(chatModels?.providers ?? [])
                     .filter((p) => p.models.length > 0)
@@ -1072,6 +1528,18 @@ export function ConversationView({
                       </option>
                     ))}
                   </select>
+                )}
+                {meterEstimate && (
+                  <ContextUsageMeter
+                    estimate={meterEstimate}
+                    canCompact={canCompact}
+                    isBusy={isBusy}
+                    isEditing={isEditing}
+                    compacting={isCompacting}
+                    open={popoverOpen}
+                    onOpenChange={handlePopoverOpenChange}
+                    onCompactNow={() => void handleCompactNow()}
+                  />
                 )}
               </div>
             )
