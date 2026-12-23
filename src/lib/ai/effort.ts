@@ -4,6 +4,25 @@ export type EffortLevel = "off" | "low" | "medium" | "high";
 
 export const ALL_EFFORTS: readonly EffortLevel[] = ["off", "low", "medium", "high"];
 
+export function effortLabel(
+  effort: EffortLevel,
+  reasoningStyle: ReasoningStyle | string | null
+): string {
+  if (reasoningStyle === "toggle") {
+    return effort === "off" ? "Off" : "On";
+  }
+  switch (effort) {
+    case "off":
+      return "Off";
+    case "low":
+      return "Low";
+    case "medium":
+      return "Medium";
+    case "high":
+      return "High";
+  }
+}
+
 export interface EffortModelInfo {
   reasoningStyle: ReasoningStyle | string | null;
   effortValues: string[];

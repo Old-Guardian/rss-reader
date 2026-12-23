@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { abortActiveGeneration } from "@/lib/ai/conversation/active";
+import { stopActiveGeneration } from "@/lib/ai/conversation/active";
 
 export async function POST(
   _req: NextRequest,
@@ -23,7 +23,7 @@ export async function POST(
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
     }
 
-    const stopped = abortActiveGeneration(conv.id);
+    const stopped = await stopActiveGeneration(conv.id);
     return NextResponse.json({ data: { stopped } });
   } catch (error) {
     console.error("Stop conversation error:", error);

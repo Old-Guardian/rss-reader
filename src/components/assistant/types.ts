@@ -1,3 +1,6 @@
+import type { ReasoningStyle } from "@/lib/ai/catalog";
+import type { EffortLevel } from "@/lib/ai/effort";
+
 export interface CurrentArticleInfo {
   id: string;
   title: string;
@@ -24,6 +27,7 @@ export interface ConversationSummaryDTO {
 }
 
 export interface AssistantMessageMetadata {
+  modelId?: string | null;
   modelLabel?: string | null;
   effort?: string | null;
   omittedTurns?: number;
@@ -41,6 +45,7 @@ export interface ConversationMessageDTO {
   parts: Array<{ type: string; text?: string }>;
   status: "streaming" | "complete" | "stopped" | "error";
   error: string | null;
+  modelId: string | null;
   modelLabel: string | null;
   effort: string | null;
   inputTokens: number | null;
@@ -57,6 +62,28 @@ export interface ConversationDetailDTO {
   lastMessageAt: string;
   contextItems: ContextItemDTO[];
   messages: ConversationMessageDTO[];
+}
+
+export interface ChatModelDTO {
+  id: string;
+  modelId: string;
+  displayName: string | null;
+  contextLength: number | null;
+  reasoningStyle: ReasoningStyle;
+  effortValues: string[];
+  defaultEffort: string;
+  maxOutput: number | null;
+}
+
+export interface ChatProviderDTO {
+  id: string;
+  name: string;
+  models: ChatModelDTO[];
+}
+
+export interface ChatModelsData {
+  providers: ChatProviderDTO[];
+  default: { modelId: string; effort: EffortLevel | null } | null;
 }
 
 export const PRESET_PROMPTS = [

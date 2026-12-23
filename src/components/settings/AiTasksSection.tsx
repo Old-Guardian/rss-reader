@@ -2,10 +2,13 @@
 
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
-import { availableEfforts, type EffortLevel } from "@/lib/ai/effort";
+import {
+  availableEfforts,
+  effortLabel,
+  type EffortLevel,
+} from "@/lib/ai/effort";
 import { SaveBar, Select, SettingRow, SettingsCard } from "./primitives";
 import {
-  effortLabel,
   TASK_META,
   type AITask,
   type ModelDTO,

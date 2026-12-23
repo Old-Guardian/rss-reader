@@ -218,16 +218,22 @@ export async function getLanguageModel(
   return model;
 }
 
-/**
- * Resolve the model and effort setting for a task.
- * Fallback order: task setting -> "chat" setting -> first enabled model.
- */
-export async function resolveTaskModel(
+export class AIModelNotFoundError extends Error {
+  constructor() {
+    super("Model not found");
+    this.name = "AIModelNotFoundError";
+  }
+}
+
+interface TaskModelSelection {
+  record: AIModelRecord;
+  requestedEffort: string | null;
+}
+
+async function selectTaskModel(
   userId: string,
   task: AITask
-): Promise<ResolvedTaskModel | null> {
-  await ensureRegistry(userId);
-
+): Promise<TaskModelSelection | null> {
   const settings = await prisma.aITaskSetting.findMany({
     where: {
       userId,
@@ -264,6 +270,13 @@ export async function resolveTaskModel(
 
   if (!record) return null;
 
+  return { record, requestedEffort };
+}
+
+async function resolveModelSelection(
+  selection: TaskModelSelection
+): Promise<ResolvedTaskModel> {
+  const { record, requestedEffort } = selection;
   const { model, effectiveKind } = await resolveProviderRuntime(
     record.provider,
     record.modelId
@@ -278,5 +291,63 @@ export async function resolveTaskModel(
     label: `${record.provider.name} / ${record.modelId}`,
     effort,
     providerOptions,
+  };
+}
+
+/**
+ * Resolve the model and effort setting for a task.
+ * Fallback order: task setting -> "chat" setting -> first enabled model.
+ */
+export async function resolveTaskModel(
+  userId: string,
+  task: AITask
+): Promise<ResolvedTaskModel | null> {
+  await ensureRegistry(userId);
+  const selection = await selectTaskModel(userId, task);
+  if (!selection) return null;
+  return resolveModelSelection(selection);
+}
+
+/**
+ * Resolve an explicit model for chat (optionally with an effort level).
+ * Falls back to the "chat" task model when no modelId is given. Throws
+ * AIModelNotFoundError when the model does not exist or belongs to another user.
+ */
+export async function resolveChatModel(
+  userId: string,
+  options: { modelId?: string; effort?: EffortLevel } = {}
+): Promise<ResolvedTaskModel | null> {
+  if (!options.modelId) {
+    return resolveTaskModel(userId, "chat");
+  }
+
+  await ensureRegistry(userId);
+  const record = await prisma.aIModel.findFirst({
+    where: { id: options.modelId, provider: { userId } },
+    include: { provider: true },
+  });
+  if (!record) {
+    throw new AIModelNotFoundError();
+  }
+
+  return resolveModelSelection({
+    record,
+    requestedEffort: options.effort ?? record.defaultEffort,
+  });
+}
+
+/**
+ * The effective default chat model and effort, using the same precedence as
+ * resolveTaskModel(userId, "chat") without constructing a runtime client.
+ */
+export async function getChatModelDefault(
+  userId: string
+): Promise<{ modelId: string; effort: EffortLevel | null } | null> {
+  await ensureRegistry(userId);
+  const selection = await selectTaskModel(userId, "chat");
+  if (!selection) return null;
+  return {
+    modelId: selection.record.id,
+    effort: resolveEffort(selection.record, selection.requestedEffort),
   };
 }
