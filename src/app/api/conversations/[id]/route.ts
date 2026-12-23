@@ -33,6 +33,7 @@ export async function GET(
           orderBy: { createdAt: "asc" },
           select: {
             id: true,
+            messageId: true,
             kind: true,
             articleId: true,
             title: true,
@@ -57,6 +58,7 @@ export async function GET(
             outputTokens: true,
             reasoningTokens: true,
             omittedTurns: true,
+            truncatedItemIds: true,
             createdAt: true,
           },
         },

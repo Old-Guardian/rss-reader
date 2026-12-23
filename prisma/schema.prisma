@@ -470,10 +470,12 @@ model ConversationMessage {
   outputTokens    Int?
   reasoningTokens Int?
   omittedTurns    Int      @default(0)
+  truncatedItemIds String[] @default([]) // context item ids cut to fit when this reply was generated
   createdAt       DateTime @default(now())
 
-  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  model        AIModel?     @relation(fields: [modelId], references: [id], onDelete: SetNull)
+  conversation Conversation             @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  model        AIModel?                 @relation(fields: [modelId], references: [id], onDelete: SetNull)
+  contextItems ConversationContextItem[]
 
   @@unique([conversationId, seq])
 }
@@ -481,6 +483,7 @@ model ConversationMessage {
 model ConversationContextItem {
   id             String   @id @default(cuid())
   conversationId String
+  messageId      String?
   kind           String   // P1: "article"
   articleId      String?  // onDelete: SetNull (ADR 0002)
   title          String
@@ -489,9 +492,11 @@ model ConversationContextItem {
   content        String   @db.Text
   createdAt      DateTime @default(now())
 
-  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  article      Article?     @relation(fields: [articleId], references: [id], onDelete: SetNull)
+  conversation Conversation        @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  message      ConversationMessage? @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  article      Article?            @relation(fields: [articleId], references: [id], onDelete: SetNull)
 
   @@index([conversationId])
+  @@index([messageId])
   @@index([articleId])
 }

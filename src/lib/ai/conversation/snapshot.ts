@@ -28,35 +28,30 @@ export function htmlToPlainText(html: string): string {
     : text;
 }
 
+export interface PreparedArticleSnapshot {
+  articleId: string;
+  title: string;
+  url: string | null;
+  sourceName: string | null;
+  content: string;
+}
+
 /**
- * Snapshot the requested user-owned articles onto a conversation, skipping any
- * article already attached to that conversation (ADR 0002, I9, I10).
+ * Read-only half of article snapshotting: load the requested user-owned
+ * articles and turn them into plain-text context item payloads (ADR 0002).
+ * The caller decides which ones are still needed after computing what remains
+ * in the conversation, and inserts them inside its transaction.
  */
-export async function snapshotArticlesForConversation(
-  conversationId: string,
+export async function prepareArticleSnapshots(
   userId: string,
   articleIds: string[]
-): Promise<number> {
+): Promise<PreparedArticleSnapshot[]> {
   const uniqueIds = [...new Set(articleIds.filter(Boolean))];
-  if (uniqueIds.length === 0) return 0;
-
-  const existing = await prisma.conversationContextItem.findMany({
-    where: {
-      conversationId,
-      articleId: { in: uniqueIds },
-    },
-    select: { articleId: true },
-  });
-  const alreadyAttached = new Set(
-    existing.map((e) => e.articleId).filter((id): id is string => Boolean(id))
-  );
-
-  const missingIds = uniqueIds.filter((id) => !alreadyAttached.has(id));
-  if (missingIds.length === 0) return 0;
+  if (uniqueIds.length === 0) return [];
 
   const articles = await prisma.article.findMany({
     where: {
-      id: { in: missingIds },
+      id: { in: uniqueIds },
       feed: { userId },
     },
     select: {
@@ -69,22 +64,20 @@ export async function snapshotArticlesForConversation(
     },
   });
 
-  if (articles.length === 0) return 0;
+  const byId = new Map(articles.map((a) => [a.id, a]));
 
-  await prisma.conversationContextItem.createMany({
-    data: articles.map((a) => {
-      const raw = a.content || a.summary || "";
-      return {
-        conversationId,
-        kind: "article",
+  return uniqueIds.flatMap((id) => {
+    const a = byId.get(id);
+    if (!a) return [];
+    const raw = a.content || a.summary || "";
+    return [
+      {
         articleId: a.id,
         title: a.title,
         url: a.url || null,
         sourceName: a.feed.title || null,
         content: htmlToPlainText(raw),
-      };
-    }),
+      },
+    ];
   });
-
-  return articles.length;
 }
