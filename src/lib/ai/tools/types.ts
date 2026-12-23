@@ -10,6 +10,8 @@ export interface StepToolBudget {
   remainingTokens: number;
   reset(tokens: number): void;
   consume(requestedTokens: number, minTokens?: number): number;
+  /** Give back the unused part of a grant. */
+  release(tokens: number): void;
 }
 
 export interface ToolContext {

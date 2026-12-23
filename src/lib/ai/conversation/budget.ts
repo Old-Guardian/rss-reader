@@ -148,7 +148,12 @@ export function extractTrailingTextFromParts(parts: unknown): string {
   if (!Array.isArray(parts)) return "";
   let lastToolIdx = -1;
   for (let i = 0; i < parts.length; i++) {
-    if (isStoredToolCallPart(parts[i]) || isStoredToolResultPart(parts[i])) {
+    // Matches stored parts and the UI's `tool-<name>` / `dynamic-tool` parts.
+    const type = (parts[i] as { type?: unknown } | null)?.type;
+    if (
+      typeof type === "string" &&
+      (type.startsWith("tool-") || type === "dynamic-tool")
+    ) {
       lastToolIdx = i;
     }
   }
@@ -526,6 +531,11 @@ export function computeItemTruncation(
 }
 
 export interface BudgetMessage {
+  /**
+   * Server-computed size of the stored parts. The client needs it because its
+   * copy of the tool results is shortened.
+   */
+  estimatedTokens?: number;
   id: string;
   seq: number;
   role: "user" | "assistant";
@@ -576,6 +586,10 @@ export function selectEffectiveCompaction<
   return best;
 }
 
+function budgetMessageTokens(m: BudgetMessage): number {
+  return m.estimatedTokens ?? estimateMessageTokens(m.parts);
+}
+
 export interface MessageTurn<T extends BudgetMessage = BudgetMessage> {
   messages: T[];
   startSeq: number;
@@ -590,7 +604,7 @@ export function groupIntoTurns<T extends BudgetMessage>(
   const turns: MessageTurn<T>[] = [];
   for (const msg of messages) {
     const msgTokens =
-      estimateMessageTokens(msg.parts) + MESSAGE_OVERHEAD_TOKENS;
+      budgetMessageTokens(msg) + MESSAGE_OVERHEAD_TOKENS;
     if (msg.role === "user" || turns.length === 0) {
       turns.push({
         messages: [msg],
@@ -661,7 +675,7 @@ export function planCompactionRange<T extends BudgetMessage>(opts: {
   const compactableMessages = compactableTurns.flatMap((t) => t.messages);
   const keptMessages = keptTurns.flatMap((t) => t.messages);
   const hasCompactableText = compactableMessages.some(
-    (m) => extractHistoryTextFromParts(m.parts).length > 0
+    (m) => budgetMessageTokens(m) > 0
   );
   const lastCompactable = compactableTurns.at(-1) ?? null;
 
@@ -869,7 +883,7 @@ export function estimateNextRequestTokens(opts: {
     ? historySourceMessages.filter((m) => m.seq > activeCompaction!.throughSeq)
     : historySourceMessages;
   const historyTokens = uncompactedHistory.reduce((sum, m) => {
-    const msgTokens = estimateMessageTokens(m.parts);
+    const msgTokens = budgetMessageTokens(m);
     return msgTokens > 0 ? sum + msgTokens + MESSAGE_OVERHEAD_TOKENS : sum;
   }, 0);
 

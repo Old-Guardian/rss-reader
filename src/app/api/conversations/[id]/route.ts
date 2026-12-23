@@ -7,6 +7,7 @@ import {
   getActiveConversationActivity,
 } from "@/lib/ai/conversation/active";
 import {
+  estimateMessageTokens,
   estimateTokens,
   isStoredToolResultPart,
   selectEffectiveCompaction,
@@ -182,7 +183,7 @@ export async function GET(
         }
         return part;
       });
-      return { ...m, parts };
+      return { ...m, parts, estimatedTokens: estimateMessageTokens(m.parts) };
     });
 
     return NextResponse.json({

@@ -141,7 +141,8 @@ function convertAssistantHistoryMessage(
         type: "tool-call",
         toolCallId: raw.toolCallId,
         toolName: raw.toolName,
-        input: raw.input ?? {},
+        // A malformed call is stored with its raw text; providers need an object.
+        input: raw.input && typeof raw.input === "object" ? raw.input : {},
       });
       pendingToolCalls.push(raw);
     } else if (isStoredToolResultPart(raw)) {

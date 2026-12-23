@@ -147,7 +147,7 @@ export function MessageBubble({
   const answerText = message.parts
     .filter((p): p is { type: "text"; text: string } => p.type === "text")
     .map((p) => p.text)
-    .join("");
+    .join("\n\n");
 
   const toolViews = message.parts
     .map(extractToolPartView)

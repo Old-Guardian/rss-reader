@@ -42,6 +42,7 @@ import {
   type HistoryMessageInput,
 } from "@/lib/ai/conversation/prompt";
 import {
+  MIN_READ_ARTICLE_TOKENS,
   createStepToolBudget,
   safeToolError,
 } from "@/lib/ai/tools/helpers";
@@ -53,6 +54,8 @@ import {
 
 const MAX_USER_CHARS = 20_000;
 const MAX_ARTICLES_PER_MESSAGE = 10;
+// Tool definitions are sent with every step but are not part of the messages.
+const TOOL_SCHEMA_TOKENS = 1_000;
 const STALE_STREAMING_MS = 10 * 60 * 1000;
 
 class ConversationDeletedError extends Error {
@@ -1108,8 +1111,9 @@ export async function POST(req: NextRequest): Promise<Response> {
                 instructions,
                 stepMessages
               );
-              const remainingBudget = compactionThreshold - estimatedStepTokens;
-              if (remainingBudget <= 0) {
+              const remainingBudget =
+                compactionThreshold - estimatedStepTokens - TOOL_SCHEMA_TOKENS;
+              if (remainingBudget < MIN_READ_ARTICLE_TOKENS) {
                 loopState.budgetLimitReached = true;
                 return {
                   toolChoice: "none" as const,

@@ -40,6 +40,7 @@ export interface ConversationSummaryDTO {
 }
 
 export interface AssistantMessageMetadata {
+  estimatedTokens?: number;
   seq?: number;
   createdAt?: string;
   modelId?: string | null;
@@ -64,6 +65,7 @@ export interface ConversationMessageDTO {
   seq: number;
   role: "user" | "assistant";
   parts: Array<Record<string, unknown>>;
+  estimatedTokens?: number;
   status: "streaming" | "complete" | "stopped" | "error";
   error: string | null;
   modelId: string | null;

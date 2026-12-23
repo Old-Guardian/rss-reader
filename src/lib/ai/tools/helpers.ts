@@ -27,7 +27,37 @@ export function createStepToolBudget(initialTokens: number): StepToolBudget {
       remaining = Math.max(0, remaining - grant);
       return grant;
     },
+    release(tokens: number) {
+      remaining += Math.max(0, Math.floor(tokens));
+    },
   };
+}
+
+/**
+ * Keep as many leading list items as fit the step budget and charge for them.
+ * `omitted` tells the model that the list is incomplete.
+ */
+export function fitItemsToBudget<T>(
+  budget: StepToolBudget,
+  items: T[]
+): { items: T[]; omitted: number } {
+  const kept: T[] = [];
+  for (const item of items) {
+    const cost = estimateTokens(JSON.stringify(item));
+    if (cost > budget.remainingTokens) break;
+    budget.consume(cost, 0);
+    kept.push(item);
+  }
+  return { items: kept, omitted: items.length - kept.length };
+}
+
+export function omittedNote(omitted: number): { omitted?: number; omittedNote?: string } {
+  return omitted > 0
+    ? {
+        omitted,
+        omittedNote: `${omitted} items were left out to fit the context budget. Narrow the filters if you need them.`,
+      }
+    : {};
 }
 
 /**
@@ -68,7 +98,7 @@ export function wrapUntrustedTag(
 ): string {
   const attrStr = Object.entries(attrs)
     .filter(([, v]) => v !== undefined && v !== null && v !== "")
-    .map(([k, v]) => `${k}="${escapeAttr(String(v))}"`)
+    .map(([k, v]) => `${k}="${escapeAttr(sanitizeUntrustedText(String(v)))}"`)
     .join(" ");
   const safeBody = sanitizeUntrustedText(body);
   return attrStr

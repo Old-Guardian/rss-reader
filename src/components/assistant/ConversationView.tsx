@@ -121,6 +121,7 @@ function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
     metadata: {
       seq: m.seq,
       createdAt: m.createdAt,
+      estimatedTokens: m.estimatedTokens,
       modelId: m.modelId,
       modelLabel: m.modelLabel,
       effort: m.effort,
@@ -734,6 +735,7 @@ export function ConversationView({
         role: m.role === "assistant" ? "assistant" : "user",
         status: m.metadata?.status,
         parts: m.parts,
+        estimatedTokens: m.metadata?.estimatedTokens,
         modelId: m.metadata?.modelId ?? null,
         inputTokens: m.metadata?.inputTokens ?? null,
         lastStepInputTokens: m.metadata?.lastStepInputTokens ?? null,
@@ -751,7 +753,9 @@ export function ConversationView({
 
   const meterEstimate = useMemo(() => {
     if (!selectedModel) return null;
-    const instructions = buildConversationInstructions("en");
+    const instructions = buildConversationInstructions("en", new Date(), {
+      toolsEnabled: selectedModel.supportsTools,
+    });
     const activePending = editingMessageId
       ? editNewAttachments
       : pendingAttachments;
