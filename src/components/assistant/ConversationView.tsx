@@ -105,10 +105,23 @@ export function ConversationView({
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
+  // Set per send: whether the server accepted it (started a reply).
+  const sendAcceptedRef = useRef(false);
+  const acceptSend = useCallback(() => {
+    sendAcceptedRef.current = true;
+    markConversationCreated();
+    clearPending();
+  }, [markConversationCreated, clearPending]);
+
   const transport = useMemo(
     () =>
       new DefaultChatTransport<AssistantUIMessage>({
         api: "/api/chat",
+        fetch: async (url, init) => {
+          const res = await fetch(url, init);
+          if (res.ok) acceptSend();
+          return res;
+        },
         // Attachments and model choice travel in the per-send `body` option:
         // handleSend captures them before any re-render can change state.
         prepareSendMessagesRequest: ({ messages: outgoing, body }) => {
@@ -139,7 +152,7 @@ export function ConversationView({
           };
         },
       }),
-    [conversationId]
+    [conversationId, acceptSend]
   );
 
   const { messages, setMessages, sendMessage, status, stop, error, clearError } =
@@ -341,17 +354,12 @@ export function ConversationView({
       setInput("");
 
       const attachArticleIds = pendingAttachments.map((a) => a.id);
-      // Optimistically move pending attachments into server flow and clear pending chips
-      if (isNew) {
-        markConversationCreated();
-      }
-      if (attachArticleIds.length > 0) {
-        clearPending();
-      }
+      const messageId = crypto.randomUUID?.() ?? `msg-${Date.now()}`;
+      sendAcceptedRef.current = false;
 
       try {
         await sendMessage(
-          { text: trimmed },
+          { id: messageId, role: "user", parts: [{ type: "text", text: trimmed }] },
           {
             body: {
               ...(attachArticleIds.length > 0 ? { attachArticleIds } : {}),
@@ -360,6 +368,13 @@ export function ConversationView({
             },
           }
         );
+        // A rejected send saved nothing: give the text back (the attachments
+        // are still pending) so it can be sent again, e.g. with another model.
+        if (!sendAcceptedRef.current) {
+          setMessages((prev) => prev.filter((m) => m.id !== messageId));
+          setInput((current) => current || trimmed);
+          return;
+        }
         // After sending completes (or starts), sync contextItems if attachments were sent
         if (attachArticleIds.length > 0) {
           void loadConversation(false);
@@ -371,11 +386,9 @@ export function ConversationView({
     [
       isBusy,
       clearError,
-      isNew,
       pendingAttachments,
-      markConversationCreated,
-      clearPending,
       sendMessage,
+      setMessages,
       loadConversation,
       selectedModelId,
       selectedEffort,
@@ -414,6 +427,8 @@ export function ConversationView({
               break;
             }
           } else if (json?.data?.stopped) {
+            // The turn was saved even if its response never reached us.
+            if (isLocalStreaming()) acceptSend();
             break;
           } else {
             pendingError = null;
@@ -442,7 +457,7 @@ export function ConversationView({
     } finally {
       setStopping(false);
     }
-  }, [stopping, conversationId, stop, loadConversation]);
+  }, [stopping, conversationId, stop, loadConversation, acceptSend]);
 
   // Escape stops a running generation when focus is inside the assistant panel,
   // without blurring fields, closing the mobile sheet, or closing the article.
@@ -646,7 +661,7 @@ export function ConversationView({
             rows={2}
             placeholder="Ask a follow-up… (Enter to send, Shift+Enter for newline)"
             aria-label="Message assistant"
-            disabled={stopping}
+            readOnly={stopping}
             className="max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-1 py-0.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
           />
           {isBusy ? (
