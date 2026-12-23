@@ -1,6 +1,5 @@
 import { generateText } from "ai";
 import { prisma } from "@/lib/prisma";
-import type { ProviderKind } from "./catalog";
 import { outputTokenLimit } from "./effort";
 import { resolveTaskModel, type AITask } from "./registry";
 
@@ -55,7 +54,7 @@ export async function runTask(
     instructions: options.instructions,
     prompt: options.prompt,
     maxOutputTokens: outputTokenLimit(
-      resolved.record.provider.kind as ProviderKind,
+      resolved.effectiveKind,
       options.maxOutputTokens,
       resolved.effort,
       resolved.record.maxOutput

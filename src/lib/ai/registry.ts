@@ -11,6 +11,7 @@ import {
   type EffortLevel,
 } from "./effort";
 import { ensureRegistry, resolveServerCredentials } from "./legacy-migration";
+import { effectiveProviderKind } from "./provider-kind";
 
 export type AITask = "chat" | "summary" | "translation" | "briefing" | "suggestions";
 
@@ -77,6 +78,7 @@ export interface AIModelRecord {
 export interface ResolvedTaskModel {
   model: LanguageModel;
   record: AIModelRecord;
+  effectiveKind: ProviderKind;
   label: string;
   effort: EffortLevel | null;
   providerOptions: Record<string, Record<string, unknown>> | undefined;
@@ -147,40 +149,38 @@ export async function listProviders(userId: string): Promise<AIProviderDTO[]> {
   });
 }
 
-/**
- * Construct an AI SDK LanguageModel for a provider record and model ID.
- * Server providers pull live credentials from AppSettings / env (I1).
- */
-export async function getLanguageModel(
+async function resolveProviderRuntime(
   providerRecord: AIProviderRecord,
   modelId: string
-): Promise<LanguageModel> {
-  const kind = providerRecord.kind as ProviderKind;
+): Promise<{ model: LanguageModel; effectiveKind: ProviderKind }> {
+  const storedKind = providerRecord.kind as ProviderKind;
 
   let apiKey: string | null = null;
   let baseUrl: string | null = providerRecord.baseUrl || null;
 
   if (providerRecord.source === "server") {
-    if (kind === "openai" || kind === "anthropic") {
-      const creds = await resolveServerCredentials(kind);
+    if (storedKind === "openai" || storedKind === "anthropic") {
+      const creds = await resolveServerCredentials(storedKind);
       if (!creds.configured) {
-        throw new Error(`Server default provider (${kind}) is not configured`);
+        throw new Error(`Server default provider (${storedKind}) is not configured`);
       }
       apiKey = creds.apiKey;
       baseUrl = creds.baseUrl;
     } else {
-      throw new Error(`Unsupported server provider kind: ${kind}`);
+      throw new Error(`Unsupported server provider kind: ${storedKind}`);
     }
   } else {
     apiKey = safeDecryptKey(providerRecord.apiKey);
   }
+
+  const kind = effectiveProviderKind(storedKind, providerRecord.source, baseUrl);
 
   if (kind === "openai") {
     const provider = createOpenAI({
       apiKey: apiKey || "ollama",
       ...(baseUrl ? { baseURL: baseUrl } : {}),
     });
-    return provider(modelId);
+    return { model: provider(modelId), effectiveKind: kind };
   }
 
   if (kind === "anthropic") {
@@ -191,7 +191,7 @@ export async function getLanguageModel(
       apiKey,
       ...(baseUrl ? { baseURL: baseUrl } : {}),
     });
-    return provider(modelId);
+    return { model: provider(modelId), effectiveKind: kind };
   }
 
   // openai-compatible
@@ -203,7 +203,19 @@ export async function getLanguageModel(
     baseURL: baseUrl,
     apiKey: apiKey || "ollama",
   });
-  return provider(modelId);
+  return { model: provider(modelId), effectiveKind: kind };
+}
+
+/**
+ * Construct an AI SDK LanguageModel for a provider record and model ID.
+ * Server providers pull live credentials from AppSettings / env (I1).
+ */
+export async function getLanguageModel(
+  providerRecord: AIProviderRecord,
+  modelId: string
+): Promise<LanguageModel> {
+  const { model } = await resolveProviderRuntime(providerRecord, modelId);
+  return model;
 }
 
 /**
@@ -252,17 +264,17 @@ export async function resolveTaskModel(
 
   if (!record) return null;
 
-  const model = await getLanguageModel(record.provider, record.modelId);
-  const effort = resolveEffort(record, requestedEffort);
-  const providerOptions = effortToProviderOptions(
-    record.provider.kind as ProviderKind,
-    record,
-    effort
+  const { model, effectiveKind } = await resolveProviderRuntime(
+    record.provider,
+    record.modelId
   );
+  const effort = resolveEffort(record, requestedEffort);
+  const providerOptions = effortToProviderOptions(effectiveKind, record, effort);
 
   return {
     model,
     record,
+    effectiveKind,
     label: `${record.provider.name} / ${record.modelId}`,
     effort,
     providerOptions,

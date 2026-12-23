@@ -42,7 +42,7 @@ function AssistantPanelInner() {
           <Button
             variant="ghost"
             size="icon-sm"
-            onClick={() => startNewConversation(true)}
+            onClick={() => startNewConversation()}
             title="New conversation"
             aria-label="New conversation"
           >

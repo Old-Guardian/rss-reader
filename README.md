@@ -132,7 +132,7 @@ That's it. Open [http://localhost:3000](http://localhost:3000) and create your a
 
 No environment variables needed: after signing in, set them up in the app under **Settings → AI** (providers, enabled models, per-task defaults and language) and **Settings → Notifications** (Telegram bot).
 
-If the server sets `OPENAI_API_KEY` / `OPENAI_BASE_URL` or `ANTHROPIC_API_KEY`, it appears automatically as a read-only **Server default** provider whose models each user can enable.
+If the server sets `OPENAI_API_KEY` / `OPENAI_BASE_URL` or `ANTHROPIC_API_KEY`, it appears automatically as a read-only **Server default** provider whose models each user can enable. When `OPENAI_BASE_URL` points at a non-OpenAI endpoint, the server default OpenAI provider uses the OpenAI-compatible chat completions API instead of the Responses API.
 
 > **Multi-user:** Each user manages their own providers, API keys, task defaults, conversations, and Telegram bot.
 

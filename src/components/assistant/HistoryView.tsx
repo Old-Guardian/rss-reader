@@ -112,7 +112,7 @@ export function HistoryView() {
       }
       setItems((prev) => prev.filter((i) => i.id !== deleting.id));
       if (deleting.id === activeConversationId) {
-        startNewConversation(false);
+        startNewConversation();
       }
       setDeleting(null);
     } catch {

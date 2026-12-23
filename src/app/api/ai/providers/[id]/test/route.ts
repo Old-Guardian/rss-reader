@@ -5,8 +5,8 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import { getLanguageModel } from "@/lib/ai/registry";
+import { resolveEffectiveProviderKind } from "@/lib/ai/legacy-migration";
 import { effortToProviderOptions, outputTokenLimit, resolveEffort } from "@/lib/ai/effort";
-import type { ProviderKind } from "@/lib/ai/catalog";
 
 const testSchema = z.object({
   modelId: z.string().trim().min(1).optional(),
@@ -53,10 +53,11 @@ export async function POST(
 
     const modelRecord = provider.models.find((m) => m.modelId === modelId);
     const languageModel = await getLanguageModel(provider, modelId);
+    const effectiveKind = await resolveEffectiveProviderKind(provider);
 
     const effort = modelRecord ? resolveEffort(modelRecord, modelRecord.defaultEffort) : null;
     const providerOptions = modelRecord
-      ? effortToProviderOptions(provider.kind as ProviderKind, modelRecord, effort)
+      ? effortToProviderOptions(effectiveKind, modelRecord, effort)
       : undefined;
 
     const startTime = Date.now();
@@ -65,7 +66,7 @@ export async function POST(
       instructions: "You are a helpful assistant. Respond briefly.",
       prompt: "Say hello in one sentence and confirm you are working.",
       maxOutputTokens: outputTokenLimit(
-        provider.kind as ProviderKind,
+        effectiveKind,
         64,
         effort,
         modelRecord?.maxOutput
