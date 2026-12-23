@@ -92,22 +92,6 @@ export const TASK_META: Array<{
   },
 ];
 
-export function effortLabel(effort: EffortLevel, reasoningStyle: ReasoningStyle): string {
-  if (reasoningStyle === "toggle") {
-    return effort === "off" ? "Off" : "On";
-  }
-  switch (effort) {
-    case "off":
-      return "Off";
-    case "low":
-      return "Low";
-    case "medium":
-      return "Medium";
-    case "high":
-      return "High";
-  }
-}
-
 export function formatContext(tokens: number | null): string {
   if (!tokens) return "—";
   if (tokens >= 1_000_000) {

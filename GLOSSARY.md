@@ -31,8 +31,12 @@ A persisted, multi-turn exchange between the user and the assistant. It exists o
 _Avoid_: Thread, chat, session, ask
 
 **Context item**:
-Something from the library that is attached to a conversation so the assistant can read it, such as an article, a feed or a highlight. Opening a conversation from an article attaches that article.
+An article attached to a conversation so the assistant can read it. It belongs to the user message it was sent with. Opening a conversation from an article attaches that article.
 _Avoid_: Attachment, file, mention, reference
+
+**Compaction**:
+Replacing the older part of a conversation with a summary in what the assistant is sent, so the conversation fits the model's context length. The user still sees every original message, and context items are not compacted.
+_Avoid_: Truncation, trimming, summary (that is a task)
 
 **Agent**:
 A named configuration a conversation runs as: its own instructions, default model and reasoning effort, and the tools it may use. The built-in one is the Reading assistant; users can create their own.

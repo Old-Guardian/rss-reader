@@ -11,7 +11,7 @@ import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
-import { resolveTaskModel } from "@/lib/ai/registry";
+import { AIModelNotFoundError, resolveChatModel } from "@/lib/ai/registry";
 import { outputTokenLimit } from "@/lib/ai/effort";
 import {
   registerActiveGeneration,
@@ -46,6 +46,8 @@ const chatRequestSchema = z.object({
       .min(1),
   }),
   attachArticleIds: z.array(z.string().trim().min(1)).max(5).optional(),
+  modelId: z.string().trim().min(1).max(128).optional(),
+  effort: z.enum(["off", "low", "medium", "high"]).optional(),
 });
 
 type StoredPart =
@@ -220,27 +222,13 @@ export async function POST(req: NextRequest): Promise<Response> {
     );
   }
 
-  // Verify ownership or create conversation
+  // Verify ownership (do not create yet; resolve the model before any writes)
   const existingConv = await prisma.conversation.findUnique({
     where: { id: body.conversationId },
     select: { id: true, userId: true },
   });
   if (existingConv && existingConv.userId !== userId) {
     return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
-  }
-  if (!existingConv) {
-    await prisma.conversation.create({
-      data: { id: body.conversationId, userId },
-    });
-  }
-
-  // Snapshot any requested articles (scoped to userId, duplicates skipped)
-  if (body.attachArticleIds && body.attachArticleIds.length > 0) {
-    await snapshotArticlesForConversation(
-      body.conversationId,
-      userId,
-      body.attachArticleIds
-    );
   }
 
   // Enforce one active generation per conversation (I5)
@@ -252,27 +240,48 @@ export async function POST(req: NextRequest): Promise<Response> {
     );
   }
 
-  // Resolve the "chat" task model (I14)
-  let resolved;
-  try {
-    resolved = await resolveTaskModel(userId, "chat");
-  } catch (err) {
-    unregisterActiveGeneration(body.conversationId, controller);
-    const msg = err instanceof Error ? err.message : "Failed to load AI model";
-    return NextResponse.json({ error: msg }, { status: 503 });
-  }
-
-  if (!resolved) {
-    unregisterActiveGeneration(body.conversationId, controller);
-    return NextResponse.json(
-      { error: "No AI model configured. Add a provider and model in Settings → AI." },
-      { status: 503 }
-    );
-  }
-
-  const assistantMessageId = generateId();
+  let generationStarted = false;
 
   try {
+    // Resolve the selected model (or the "chat" task default) before writes (I14)
+    let resolved;
+    try {
+      resolved = await resolveChatModel(userId, {
+        modelId: body.modelId,
+        effort: body.effort,
+      });
+    } catch (err) {
+      if (err instanceof AIModelNotFoundError) {
+        return NextResponse.json({ error: "Model not found" }, { status: 404 });
+      }
+      const msg = err instanceof Error ? err.message : "Failed to load AI model";
+      return NextResponse.json({ error: msg }, { status: 503 });
+    }
+
+    if (!resolved) {
+      return NextResponse.json(
+        { error: "No AI model configured. Add a provider and model in Settings → AI." },
+        { status: 503 }
+      );
+    }
+
+    if (!existingConv) {
+      await prisma.conversation.create({
+        data: { id: body.conversationId, userId },
+      });
+    }
+
+    // Snapshot any requested articles (scoped to userId, duplicates skipped)
+    if (body.attachArticleIds && body.attachArticleIds.length > 0) {
+      await snapshotArticlesForConversation(
+        body.conversationId,
+        userId,
+        body.attachArticleIds
+      );
+    }
+
+    const assistantMessageId = generateId();
+
     // Expire any stale "streaming" placeholders older than 10 minutes (I6)
     await prisma.conversationMessage.updateMany({
       where: {
@@ -373,6 +382,7 @@ export async function POST(req: NextRequest): Promise<Response> {
 
     // Server-side tee: runs independently of client connection so closing the
     // tab still finishes generation and persists parts + usage (D19).
+    generationStarted = true;
     void consumeAndPersist({
       stream: result.stream,
       conversationId: body.conversationId,
@@ -381,6 +391,9 @@ export async function POST(req: NextRequest): Promise<Response> {
       userText,
       isFirstTurn,
       controller,
+    }).catch((err) => {
+      console.error("[Chat] Failed to persist assistant message:", err);
+      unregisterActiveGeneration(body.conversationId, controller);
     });
 
     const uiStream = toUIMessageStream({
@@ -390,6 +403,7 @@ export async function POST(req: NextRequest): Promise<Response> {
       messageMetadata: ({ part }) => {
         if (part.type === "start") {
           return {
+            modelId: resolved.record.id,
             modelLabel: resolved.label,
             effort: resolved.effort,
             omittedTurns,
@@ -397,6 +411,7 @@ export async function POST(req: NextRequest): Promise<Response> {
         }
         if (part.type === "finish") {
           return {
+            modelId: resolved.record.id,
             modelLabel: resolved.label,
             effort: resolved.effort,
             omittedTurns,
@@ -412,9 +427,12 @@ export async function POST(req: NextRequest): Promise<Response> {
 
     return createUIMessageStreamResponse({ stream: uiStream });
   } catch (err) {
-    unregisterActiveGeneration(body.conversationId, controller);
     console.error("[Chat] Error starting generation:", err);
     const msg = err instanceof Error ? err.message : "Failed to start conversation";
     return NextResponse.json({ error: msg }, { status: 500 });
+  } finally {
+    if (!generationStarted) {
+      unregisterActiveGeneration(body.conversationId, controller);
+    }
   }
 }

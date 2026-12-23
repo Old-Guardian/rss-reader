@@ -15,15 +15,27 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import {
+  ALL_EFFORTS,
+  availableEfforts,
+  effortLabel,
+  resolveEffort,
+  type EffortLevel,
+} from "@/lib/ai/effort";
 import { useAssistant } from "./AssistantProvider";
 import { renderMarkdown } from "./markdown";
 import {
   PRESET_PROMPTS,
   type AssistantMessageMetadata,
+  type ChatModelDTO,
+  type ChatModelsData,
   type ContextItemDTO,
   type ConversationDetailDTO,
   type ConversationMessageDTO,
 } from "./types";
+
+const STOP_RETRY_ATTEMPTS = 6;
+const STOP_RETRY_DELAY_MS = 200;
 
 type AssistantUIMessage = UIMessage<AssistantMessageMetadata>;
 
@@ -44,6 +56,7 @@ function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
     role: m.role,
     parts,
     metadata: {
+      modelId: m.modelId,
       modelLabel: m.modelLabel,
       effort: m.effort,
       omittedTurns: m.omittedTurns,
@@ -75,18 +88,42 @@ export function ConversationView({
   const [input, setInput] = useState("");
   const [contextItems, setContextItems] = useState<ContextItemDTO[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(!isNew);
+  const [historyReady, setHistoryReady] = useState(isNew);
   const [dbStreaming, setDbStreaming] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [chatModels, setChatModels] = useState<ChatModelsData | null>(null);
+  const [modelsLoaded, setModelsLoaded] = useState(false);
+  const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
+  const [selectedEffort, setSelectedEffort] = useState<EffortLevel | null>(null);
+  const selectionInitializedRef = useRef(false);
+  const startedAsNewRef = useRef(isNew);
+  const initialAssistantRef = useRef<{
+    modelId: string | null;
+    effort: string | null;
+  } | null>(null);
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  // Set per send: whether the server accepted it (started a reply).
+  const sendAcceptedRef = useRef(false);
+  const acceptSend = useCallback(() => {
+    sendAcceptedRef.current = true;
+    markConversationCreated();
+    clearPending();
+  }, [markConversationCreated, clearPending]);
 
   const transport = useMemo(
     () =>
       new DefaultChatTransport<AssistantUIMessage>({
         api: "/api/chat",
-        // Attachments travel in the per-send `body` option: handleSend captures
-        // them before clearing the pending chips, so a re-render can't drop them.
+        fetch: async (url, init) => {
+          const res = await fetch(url, init);
+          if (res.ok) acceptSend();
+          return res;
+        },
+        // Attachments and model choice travel in the per-send `body` option:
+        // handleSend captures them before any re-render can change state.
         prepareSendMessagesRequest: ({ messages: outgoing, body }) => {
           const last = outgoing[outgoing.length - 1];
           const attachArticleIds = Array.isArray(body?.attachArticleIds)
@@ -94,6 +131,10 @@ export function ConversationView({
                 (id): id is string => typeof id === "string"
               )
             : [];
+          const modelId =
+            typeof body?.modelId === "string" && body.modelId ? body.modelId : null;
+          const effort =
+            typeof body?.effort === "string" && body.effort ? body.effort : null;
           return {
             body: {
               conversationId,
@@ -105,11 +146,13 @@ export function ConversationView({
                 ),
               },
               ...(attachArticleIds.length > 0 ? { attachArticleIds } : {}),
+              ...(modelId ? { modelId } : {}),
+              ...(effort ? { effort } : {}),
             },
           };
         },
       }),
-    [conversationId]
+    [conversationId, acceptSend]
   );
 
   const { messages, setMessages, sendMessage, status, stop, error, clearError } =
@@ -124,6 +167,11 @@ export function ConversationView({
         toast.error(err.message || "AI request failed");
       },
     });
+
+  const statusRef = useRef(status);
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
 
   const loadConversation = useCallback(
     async (showLoader: boolean) => {
@@ -141,10 +189,21 @@ export function ConversationView({
         setContextItems(conv.contextItems);
         setMessages(conv.messages.map(dtoToUIMessage));
         setDbStreaming(conv.messages.some((m) => m.status === "streaming"));
+        if (showLoader) {
+          const lastAssistant = [...conv.messages]
+            .reverse()
+            .find((m) => m.role === "assistant");
+          initialAssistantRef.current = lastAssistant
+            ? { modelId: lastAssistant.modelId, effort: lastAssistant.effort }
+            : { modelId: null, effort: null };
+        }
       } catch {
         /* keep previous state */
       } finally {
-        if (showLoader) setLoadingHistory(false);
+        if (showLoader) {
+          setLoadingHistory(false);
+          setHistoryReady(true);
+        }
       }
     },
     [conversationId, setMessages]
@@ -161,7 +220,107 @@ export function ConversationView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId]);
 
-  // I7: Poll every 3 seconds when a message is still streaming on the server
+  // Load the selectable chat models and their defaults once per conversation view.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch("/api/ai/chat-models");
+        if (!res.ok) return;
+        const json = await res.json().catch(() => null);
+        const data = json?.data as ChatModelsData | undefined;
+        if (!cancelled && data) setChatModels(data);
+      } catch {
+        // Sending still works without an explicit model selection.
+      } finally {
+        if (!cancelled) setModelsLoaded(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const modelEntries = useMemo(
+    () =>
+      (chatModels?.providers ?? []).flatMap((provider) =>
+        provider.models.map((model) => ({ provider, model }))
+      ),
+    [chatModels]
+  );
+
+  const modelById = useMemo(
+    () => new Map(modelEntries.map(({ model }) => [model.id, model])),
+    [modelEntries]
+  );
+
+  // Initialize the picker once both the conversation and model list are known.
+  // Later refetches (polling, onFinish) must not overwrite the user's choice.
+  useEffect(() => {
+    if (selectionInitializedRef.current) return;
+    if (!modelsLoaded || !historyReady) return;
+    selectionInitializedRef.current = true;
+    if (!chatModels || modelEntries.length === 0) return;
+
+    const allModels = modelEntries.map(({ model }) => model);
+    let nextModel: ChatModelDTO | null = null;
+    let nextEffort: EffortLevel | null = null;
+
+    if (!startedAsNewRef.current) {
+      const lastAssistant = initialAssistantRef.current;
+      const lastModelId = lastAssistant?.modelId ?? null;
+      const storedModel = lastModelId
+        ? allModels.find((m) => m.id === lastModelId) ?? null
+        : null;
+      if (storedModel) {
+        nextModel = storedModel;
+        nextEffort = resolveEffort(
+          storedModel,
+          lastAssistant?.effort ?? storedModel.defaultEffort
+        );
+      }
+    }
+
+    if (!nextModel) {
+      const defaultModelId = chatModels.default?.modelId ?? null;
+      const defaultModel = defaultModelId
+        ? allModels.find((m) => m.id === defaultModelId) ?? null
+        : null;
+      if (defaultModel) {
+        nextModel = defaultModel;
+        nextEffort = resolveEffort(
+          defaultModel,
+          chatModels.default?.effort ?? defaultModel.defaultEffort
+        );
+      }
+    }
+
+    if (!nextModel) {
+      nextModel = allModels[0];
+      nextEffort = resolveEffort(nextModel, null);
+    }
+
+    setSelectedModelId(nextModel.id);
+    setSelectedEffort(nextEffort);
+  }, [modelsLoaded, historyReady, chatModels, modelEntries]);
+
+  const selectedModel = selectedModelId
+    ? modelById.get(selectedModelId) ?? null
+    : null;
+  const effortOptions = selectedModel ? availableEfforts(selectedModel) : [];
+
+  const handleModelChange = useCallback(
+    (nextModelId: string) => {
+      const nextModel = modelById.get(nextModelId);
+      if (!nextModel) return;
+      setSelectedModelId(nextModel.id);
+      // Keep the current effort when supported; otherwise use the new default.
+      setSelectedEffort(resolveEffort(nextModel, selectedEffort));
+    },
+    [modelById, selectedEffort]
+  );
+
+  // Poll every 3 seconds when a message is still streaming on the server
   useEffect(() => {
     if (!dbStreaming || status === "streaming" || status === "submitted") return;
     const timer = setInterval(() => {
@@ -195,19 +354,27 @@ export function ConversationView({
       setInput("");
 
       const attachArticleIds = pendingAttachments.map((a) => a.id);
-      // Optimistically move pending attachments into server flow and clear pending chips
-      if (isNew) {
-        markConversationCreated();
-      }
-      if (attachArticleIds.length > 0) {
-        clearPending();
-      }
+      const messageId = crypto.randomUUID?.() ?? `msg-${Date.now()}`;
+      sendAcceptedRef.current = false;
 
       try {
         await sendMessage(
-          { text: trimmed },
-          attachArticleIds.length > 0 ? { body: { attachArticleIds } } : undefined
+          { id: messageId, role: "user", parts: [{ type: "text", text: trimmed }] },
+          {
+            body: {
+              ...(attachArticleIds.length > 0 ? { attachArticleIds } : {}),
+              ...(selectedModelId ? { modelId: selectedModelId } : {}),
+              ...(selectedEffort ? { effort: selectedEffort } : {}),
+            },
+          }
         );
+        // A rejected send saved nothing: give the text back (the attachments
+        // are still pending) so it can be sent again, e.g. with another model.
+        if (!sendAcceptedRef.current) {
+          setMessages((prev) => prev.filter((m) => m.id !== messageId));
+          setInput((current) => current || trimmed);
+          return;
+        }
         // After sending completes (or starts), sync contextItems if attachments were sent
         if (attachArticleIds.length > 0) {
           void loadConversation(false);
@@ -219,30 +386,100 @@ export function ConversationView({
     [
       isBusy,
       clearError,
-      isNew,
       pendingAttachments,
-      markConversationCreated,
-      clearPending,
       sendMessage,
+      setMessages,
       loadConversation,
+      selectedModelId,
+      selectedEffort,
     ]
   );
 
   const handleStop = useCallback(async () => {
     if (stopping) return;
     setStopping(true);
+    // A stop request can arrive before the server registers the generation.
+    // Retry briefly while the local stream is still submitting/streaming.
+    const isLocalStreaming = () =>
+      statusRef.current === "submitted" || statusRef.current === "streaming";
+    const attempts = isLocalStreaming() ? STOP_RETRY_ATTEMPTS : 1;
     try {
-      await fetch(`/api/conversations/${conversationId}/stop`, {
-        method: "POST",
-      }).catch(() => {});
+      let failure: string | null = null;
+      let pendingError: string | null = null;
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        let retryable = false;
+        try {
+          const res = await fetch(`/api/conversations/${conversationId}/stop`, {
+            method: "POST",
+          });
+          const json = await res.json().catch(() => null);
+          const message =
+            (json && typeof json.error === "string" && json.error) ||
+            "Couldn't stop generation";
+          if (!res.ok) {
+            // A new conversation may not exist until /api/chat resolves the
+            // model; keep retrying while the local stream is still pending.
+            if (res.status === 404 && isLocalStreaming()) {
+              retryable = true;
+              pendingError = message;
+            } else {
+              failure = message;
+              break;
+            }
+          } else if (json?.data?.stopped) {
+            // The turn was saved even if its response never reached us.
+            if (isLocalStreaming()) acceptSend();
+            break;
+          } else {
+            pendingError = null;
+            retryable = true;
+          }
+        } catch (err) {
+          failure =
+            err instanceof Error && err.message
+              ? err.message
+              : "Couldn't stop generation";
+          break;
+        }
+        if (!retryable || !isLocalStreaming() || attempt === attempts - 1) {
+          if (retryable && isLocalStreaming()) {
+            failure = pendingError ?? "Couldn't stop generation";
+          }
+          break;
+        }
+        await new Promise((resolve) =>
+          setTimeout(resolve, STOP_RETRY_DELAY_MS)
+        );
+      }
+      if (failure) toast.error(failure);
       stop();
-      setTimeout(() => {
-        void loadConversation(false);
-      }, 300);
+      await loadConversation(false);
     } finally {
       setStopping(false);
     }
-  }, [stopping, conversationId, stop, loadConversation]);
+  }, [stopping, conversationId, stop, loadConversation, acceptSend]);
+
+  // Escape stops a running generation when focus is inside the assistant panel,
+  // without blurring fields, closing the mobile sheet, or closing the article.
+  useEffect(() => {
+    if (!isBusy) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      const panel = document.querySelector("[data-assistant-panel]");
+      if (!panel) return;
+      const target = event.target instanceof Node ? event.target : null;
+      const active = document.activeElement;
+      const focusInside =
+        (target !== null && panel.contains(target)) ||
+        (active !== null && active !== document.body && panel.contains(active));
+      if (!focusInside) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void handleStop();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [isBusy, handleStop]);
 
   if (loadingHistory) {
     return (
@@ -323,9 +560,18 @@ export function ConversationView({
           </div>
         ) : (
           <div className="space-y-4">
-            {messages.map((msg) => (
-              <MessageBubble key={msg.id} message={msg} />
-            ))}
+            {messages.map((msg) => {
+              const model = msg.metadata?.modelId
+                ? modelById.get(msg.metadata.modelId) ?? null
+                : null;
+              return (
+                <MessageBubble
+                  key={msg.id}
+                  message={msg}
+                  reasoningStyle={model?.reasoningStyle ?? null}
+                />
+              );
+            })}
             {(status === "submitted" || (dbStreaming && status === "ready")) && (
               <div className="flex items-center gap-2 px-1 text-xs text-muted-foreground" role="status">
                 <Loader2 size={13} className="animate-spin text-primary" aria-hidden />
@@ -356,6 +602,45 @@ export function ConversationView({
           </button>
         )}
 
+        {selectedModel && (
+          <div className="mb-2 flex flex-wrap items-center gap-1.5">
+            <select
+              aria-label="Model"
+              value={selectedModel.id}
+              onChange={(e) => handleModelChange(e.target.value)}
+              className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
+            >
+              {(chatModels?.providers ?? [])
+                .filter((p) => p.models.length > 0)
+                .map((p) => (
+                  <optgroup key={p.id} label={p.name}>
+                    {p.models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.displayName || m.modelId}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+            </select>
+            {effortOptions.length > 0 && (
+              <select
+                aria-label="Reasoning effort"
+                value={selectedEffort ?? ""}
+                onChange={(e) =>
+                  setSelectedEffort(e.target.value as EffortLevel)
+                }
+                className="h-7 w-auto max-w-full shrink-0 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
+              >
+                {effortOptions.map((eff) => (
+                  <option key={eff} value={eff}>
+                    {effortLabel(eff, selectedModel.reasoningStyle)}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
+
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -368,7 +653,8 @@ export function ConversationView({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              // Enter while an IME is composing confirms the candidate.
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void handleSend(input);
               }
@@ -376,7 +662,7 @@ export function ConversationView({
             rows={2}
             placeholder="Ask a follow-up… (Enter to send, Shift+Enter for newline)"
             aria-label="Message assistant"
-            disabled={stopping}
+            readOnly={stopping}
             className="max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-1 py-0.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
           />
           {isBusy ? (
@@ -409,7 +695,13 @@ export function ConversationView({
   );
 }
 
-function MessageBubble({ message }: { message: AssistantUIMessage }) {
+function MessageBubble({
+  message,
+  reasoningStyle,
+}: {
+  message: AssistantUIMessage;
+  reasoningStyle: string | null;
+}) {
   const meta = message.metadata;
 
   if (message.role === "user") {
@@ -439,6 +731,10 @@ function MessageBubble({ message }: { message: AssistantUIMessage }) {
     meta?.inputTokens != null ||
     meta?.outputTokens != null ||
     meta?.reasoningTokens != null;
+  const effortText =
+    meta?.effort && (ALL_EFFORTS as readonly string[]).includes(meta.effort)
+      ? effortLabel(meta.effort as EffortLevel, reasoningStyle)
+      : null;
 
   return (
     <div className="space-y-1.5">
@@ -500,11 +796,14 @@ function MessageBubble({ message }: { message: AssistantUIMessage }) {
         </div>
       )}
 
-      {(meta?.modelLabel || hasTokens) && (
+      {(meta?.modelLabel || effortText || hasTokens) && (
         <p className="text-[10.5px] text-muted-foreground">
           {meta?.modelLabel}
+          {effortText && (
+            <span className={cn(meta?.modelLabel && "ml-1.5")}>{effortText}</span>
+          )}
           {hasTokens && (
-            <span className={cn(meta?.modelLabel && "ml-1.5")}>
+            <span className={cn((meta?.modelLabel || effortText) && "ml-1.5")}>
               {meta?.inputTokens ?? "—"} in · {meta?.outputTokens ?? "—"} out
               {meta?.reasoningTokens ? ` · ${meta.reasoningTokens} reasoning` : ""}
             </span>

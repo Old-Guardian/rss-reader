@@ -29,10 +29,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { availableEfforts, type EffortLevel } from "@/lib/ai/effort";
+import {
+  availableEfforts,
+  effortLabel,
+  type EffortLevel,
+} from "@/lib/ai/effort";
 import { Note, PasswordInput, Select, SettingsCard, StatusBadge } from "./primitives";
 import {
-  effortLabel,
   formatContext,
   KIND_META,
   type ModelDTO,

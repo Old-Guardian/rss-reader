@@ -50,6 +50,7 @@ export async function GET(
             parts: true,
             status: true,
             error: true,
+            modelId: true,
             modelLabel: true,
             effort: true,
             inputTokens: true,
