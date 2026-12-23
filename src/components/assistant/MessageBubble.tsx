@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, type MouseEvent } from "react";
-import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   ChevronRight,
@@ -20,7 +19,7 @@ import { renderMarkdown } from "./markdown";
 import {
   ToolStepCard,
   extractToolPartView,
-  openInAppArticle,
+  useOpenInAppArticle,
 } from "./ToolStepCard";
 import type {
   AssistantUIMessage,
@@ -79,7 +78,7 @@ export function MessageBubble({
   onEdit?: () => void;
   onRegenerate?: () => void;
 }) {
-  const router = useRouter();
+  const openInAppArticle = useOpenInAppArticle();
   const meta = message.metadata;
 
   const handleMarkdownClick = useCallback(
@@ -94,10 +93,10 @@ export function MessageBubble({
       if (!href) return;
       if (href.startsWith("/feeds?") || href === "/feeds") {
         e.preventDefault();
-        openInAppArticle(router, href);
+        openInAppArticle(href);
       }
     },
-    [router]
+    [openInAppArticle]
   );
 
   if (message.role === "user") {

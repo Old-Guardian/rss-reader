@@ -1,5 +1,6 @@
 "use client";
 
+import { useCallback } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
@@ -13,6 +14,7 @@ import {
   Tag,
   Wrench,
 } from "lucide-react";
+import { useAssistant } from "./AssistantProvider";
 
 export interface ToolPartView {
   toolCallId: string;
@@ -93,9 +95,6 @@ function summarizeInput(toolName: string, input: unknown): string {
   }
   if (toolName === "read_article") {
     const bits: string[] = [];
-    if (typeof rec.articleId === "string") {
-      bits.push(rec.articleId.slice(0, 12));
-    }
     if (typeof rec.offset === "number" && rec.offset > 0) {
       bits.push(`offset ${rec.offset}`);
     }
@@ -166,32 +165,37 @@ function summarizeOutputBadge(
   return { text: "Done", isError: false };
 }
 
-export function openInAppArticle(
-  router: ReturnType<typeof useRouter>,
-  href: string
-) {
-  try {
-    const url = new URL(href, window.location.origin);
-    const articleId = url.searchParams.get("articleId");
-    if (
-      url.pathname === "/feeds" &&
-      articleId &&
-      window.location.pathname === "/feeds" &&
-      new URLSearchParams(window.location.search).get("articleId") === articleId
-    ) {
-      window.dispatchEvent(
-        new CustomEvent("feed:open-article", { detail: { articleId } })
-      );
-      return;
-    }
-  } catch {
-    /* fall through to router.push */
-  }
-  router.push(href);
+/** Open an in-app article link from the assistant. */
+export function useOpenInAppArticle(): (href: string) => void {
+  const router = useRouter();
+  const { setOpen } = useAssistant();
+  return useCallback(
+    (href: string) => {
+      // On small screens the assistant is a drawer that would cover the article.
+      if (!window.matchMedia("(min-width: 768px)").matches) setOpen(false);
+
+      const url = new URL(href, window.location.origin);
+      const articleId = url.searchParams.get("articleId");
+      if (
+        articleId &&
+        url.pathname === "/feeds" &&
+        window.location.pathname === "/feeds" &&
+        new URLSearchParams(window.location.search).get("articleId") === articleId
+      ) {
+        // Same URL: a push would not reopen an article the user has left.
+        window.dispatchEvent(
+          new CustomEvent("feed:open-article", { detail: { articleId } })
+        );
+        return;
+      }
+      router.push(href);
+    },
+    [router, setOpen]
+  );
 }
 
 export function ToolStepCard({ view }: { view: ToolPartView }) {
-  const router = useRouter();
+  const openInAppArticle = useOpenInAppArticle();
   const { label, Icon } = getToolMeta(view.toolName);
   const inputSummary = summarizeInput(view.toolName, view.input);
   const isRunning =
@@ -283,7 +287,7 @@ export function ToolStepCard({ view }: { view: ToolPartView }) {
                           href={href}
                           onClick={(e) => {
                             e.preventDefault();
-                            openInAppArticle(router, href);
+                            openInAppArticle(href);
                           }}
                           className="min-w-0 truncate font-medium text-primary hover:underline"
                         >
@@ -325,10 +329,7 @@ export function ToolStepCard({ view }: { view: ToolPartView }) {
                   href={`/feeds?articleId=${outputRec.articleId}`}
                   onClick={(e) => {
                     e.preventDefault();
-                    openInAppArticle(
-                      router,
-                      `/feeds?articleId=${outputRec.articleId}`
-                    );
+                    openInAppArticle(`/feeds?articleId=${outputRec.articleId}`);
                   }}
                   className="font-medium text-primary hover:underline"
                 >
@@ -463,7 +464,7 @@ export function ToolStepCard({ view }: { view: ToolPartView }) {
                           href={href}
                           onClick={(e) => {
                             e.preventDefault();
-                            openInAppArticle(router, href);
+                            openInAppArticle(href);
                           }}
                           className="text-[10px] text-primary hover:underline"
                         >
