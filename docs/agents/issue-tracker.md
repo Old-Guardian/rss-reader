@@ -12,7 +12,7 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 - **Apply / remove labels**: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`
 - **Close**: `gh issue close <number> --comment "..."`
 
-Always target the fork: pass `--repo Old-Guardian/rss-reader` to every `gh issue` / `gh label` / `gh api` call (or run `gh repo set-default Old-Guardian/rss-reader` once). Never file issues on the `upstream` remote (`0xhav0c/Feed2040`).
+Always target `Old-Guardian/rss-reader`: pass `--repo Old-Guardian/rss-reader` to `gh issue` / `gh label` / `gh pr`, and use `repos/Old-Guardian/rss-reader/...` paths with `gh api`. Never file issues or PRs on the original project (`0xhav0c/Feed2040`).
 
 ## Pull requests as a triage surface
 
