@@ -26,6 +26,7 @@ export const COMPACTION_INSTRUCTIONS = [
   "- The user's goals, intent, and constraints.",
   "- Decisions made and preferences stated.",
   "- Key facts, findings, and conclusions, keeping the article titles they came from.",
+  "- Any tool calls made (what was searched or read) and their key shortened findings, so follow-up turns know what has already been checked.",
   "- Open questions and unresolved follow-ups.",
   "If a <previous_summary> is provided, merge it with the new <transcript> into one updated summary without dropping important facts.",
   "Output only the summary text, with no preamble or commentary.",

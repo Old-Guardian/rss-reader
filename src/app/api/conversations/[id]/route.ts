@@ -8,7 +8,9 @@ import {
 } from "@/lib/ai/conversation/active";
 import {
   estimateTokens,
+  isStoredToolResultPart,
   selectEffectiveCompaction,
+  summarizeToolOutputForClient,
 } from "@/lib/ai/conversation/budget";
 
 const STALE_STREAMING_MS = 10 * 60 * 1000;
@@ -63,10 +65,13 @@ export async function GET(
             modelLabel: true,
             effort: true,
             inputTokens: true,
+            lastStepInputTokens: true,
             outputTokens: true,
             reasoningTokens: true,
             omittedTurns: true,
             truncatedItemIds: true,
+            toolStepLimitReached: true,
+            budgetLimitReached: true,
             createdAt: true,
           },
         },
@@ -160,6 +165,26 @@ export async function GET(
 
     const activity = getActiveConversationActivity(conv.id);
 
+    const projectedMessages = conv.messages.map((m) => {
+      if (!Array.isArray(m.parts)) return m;
+      const parts = m.parts.map((part) => {
+        if (isStoredToolResultPart(part) && !part.isError) {
+          return {
+            ...(part as Record<string, unknown>),
+            output: summarizeToolOutputForClient(part.toolName, part.output),
+          };
+        }
+        // Strip internal provider metadata from client responses to keep polls lean.
+        if (part && typeof part === "object" && "providerMetadata" in part) {
+          const rest = { ...(part as Record<string, unknown>) };
+          delete rest.providerMetadata;
+          return rest;
+        }
+        return part;
+      });
+      return { ...m, parts };
+    });
+
     return NextResponse.json({
       data: {
         id: conv.id,
@@ -170,7 +195,7 @@ export async function GET(
           ...item,
           estimatedTokens: item.estimatedTokens ?? 0,
         })),
-        messages: conv.messages,
+        messages: projectedMessages,
         compaction: effective,
         activity,
       },

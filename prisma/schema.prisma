@@ -468,12 +468,15 @@ model ConversationMessage {
   modelId         String?  // AIModel.id, set null on model delete
   modelLabel      String?  // "<provider name> / <model ID>" snapshot for display
   effort          String?
-  inputTokens     Int?
-  outputTokens    Int?
-  reasoningTokens Int?
-  omittedTurns    Int      @default(0)
-  truncatedItemIds String[] @default([]) // context item ids cut to fit when this reply was generated
-  createdAt       DateTime @default(now())
+  inputTokens            Int?
+  lastStepInputTokens    Int?
+  outputTokens           Int?
+  reasoningTokens        Int?
+  omittedTurns           Int      @default(0)
+  truncatedItemIds       String[] @default([]) // context item ids cut to fit when this reply was generated
+  toolStepLimitReached   Boolean  @default(false)
+  budgetLimitReached     Boolean  @default(false)
+  createdAt              DateTime @default(now())
 
   conversation Conversation              @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   model        AIModel?                  @relation(fields: [modelId], references: [id], onDelete: SetNull)

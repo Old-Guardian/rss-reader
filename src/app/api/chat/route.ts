@@ -2,11 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   createUIMessageStreamResponse,
   generateId,
+  isStepCount,
   streamText,
   toUIMessageStream,
   type TextStreamPart,
   type ToolSet,
 } from "ai";
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
@@ -20,21 +22,30 @@ import {
   type PendingChatRequest,
 } from "@/lib/ai/conversation/active";
 import {
+  MAX_TOOL_STEPS,
   estimateNextRequestTokens,
   estimateTokens,
   planCompactionRange,
   selectEffectiveCompaction,
   type BudgetMessage,
+  type StoredMessagePart,
+  type StoredProviderMetadata,
 } from "@/lib/ai/conversation/budget";
 import { runCompaction, type CompactionResult } from "@/lib/ai/conversation/compaction";
 import { prepareArticleSnapshots } from "@/lib/ai/conversation/snapshot";
 import {
   buildConversationInstructions,
   buildConversationMessages,
+  estimateModelMessagesTokens,
   extractTextFromParts,
   type ContextItemInput,
   type HistoryMessageInput,
 } from "@/lib/ai/conversation/prompt";
+import {
+  createStepToolBudget,
+  safeToolError,
+} from "@/lib/ai/tools/helpers";
+import { buildToolSet } from "@/lib/ai/tools/registry";
 import {
   generateConversationTitle,
   setFallbackConversationTitle,
@@ -114,17 +125,56 @@ const chatRequestSchema = z.preprocess((raw) => {
   return raw;
 }, parsedChatRequestSchema);
 
-type StoredPart =
-  | { type: "text"; text: string }
-  | { type: "reasoning"; text: string };
+interface LoopState {
+  toolStepLimitReached: boolean;
+  budgetLimitReached: boolean;
+}
 
 interface PersistedAccumulator {
-  parts: StoredPart[];
+  parts: StoredMessagePart[];
   inputTokens: number | null;
+  lastStepInputTokens: number | null;
   outputTokens: number | null;
   reasoningTokens: number | null;
   sawAbort: boolean;
   errorMessage: string | null;
+}
+
+function mergeMetadata(
+  existing: StoredProviderMetadata | undefined,
+  incoming: unknown
+): StoredProviderMetadata | undefined {
+  if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
+    return existing;
+  }
+  let sanitized: StoredProviderMetadata | null = null;
+  try {
+    sanitized = JSON.parse(JSON.stringify(incoming)) as StoredProviderMetadata;
+  } catch {
+    return existing;
+  }
+  if (!sanitized || typeof sanitized !== "object" || Array.isArray(sanitized)) {
+    return existing;
+  }
+  const merged: StoredProviderMetadata = existing ? { ...existing } : {};
+  for (const [providerKey, val] of Object.entries(sanitized)) {
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      merged[providerKey] = {
+        ...(merged[providerKey] ?? {}),
+        ...(val as Record<string, unknown>),
+      };
+    }
+  }
+  return Object.keys(merged).length > 0 ? merged : existing;
+}
+
+function sanitizeJsonValue(value: unknown): unknown {
+  if (value === undefined) return null;
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return String(value);
+  }
 }
 
 async function consumeAndPersist(opts: {
@@ -135,10 +185,13 @@ async function consumeAndPersist(opts: {
   userText: string;
   isFirstTurn: boolean;
   controller: AbortController;
+  loopState: LoopState;
+  priorToolSteps?: number;
 }): Promise<void> {
   const acc: PersistedAccumulator = {
     parts: [],
     inputTokens: null,
+    lastStepInputTokens: null,
     outputTokens: null,
     reasoningTokens: null,
     sawAbort: false,
@@ -147,6 +200,10 @@ async function consumeAndPersist(opts: {
 
   let activeReasoningIndex = -1;
   let activeTextIndex = -1;
+  let currentToolStepIndex = opts.priorToolSteps ?? 0;
+  let sawToolCallInStep = false;
+  const seenToolResultIds = new Set<string>();
+  const toolStepByCallId = new Map<string, number>();
 
   const reader = opts.stream.getReader();
   try {
@@ -155,23 +212,117 @@ async function consumeAndPersist(opts: {
       if (done) break;
 
       if (part.type === "reasoning-start") {
-        activeReasoningIndex = acc.parts.push({ type: "reasoning", text: "" }) - 1;
+        const meta = mergeMetadata(undefined, part.providerMetadata);
+        activeReasoningIndex =
+          acc.parts.push({
+            type: "reasoning",
+            text: "",
+            ...(meta ? { providerMetadata: meta } : {}),
+          }) - 1;
       } else if (part.type === "reasoning-delta") {
         if (activeReasoningIndex < 0) {
-          activeReasoningIndex = acc.parts.push({ type: "reasoning", text: "" }) - 1;
+          activeReasoningIndex =
+            acc.parts.push({ type: "reasoning", text: "" }) - 1;
         }
-        acc.parts[activeReasoningIndex].text += part.text;
+        const target = acc.parts[activeReasoningIndex];
+        if (target && target.type === "reasoning") {
+          target.text += part.text;
+          const meta = mergeMetadata(
+            target.providerMetadata,
+            part.providerMetadata
+          );
+          if (meta) target.providerMetadata = meta;
+        }
       } else if (part.type === "reasoning-end") {
+        if (activeReasoningIndex >= 0) {
+          const target = acc.parts[activeReasoningIndex];
+          if (target && target.type === "reasoning") {
+            const meta = mergeMetadata(
+              target.providerMetadata,
+              part.providerMetadata
+            );
+            if (meta) target.providerMetadata = meta;
+          }
+        }
         activeReasoningIndex = -1;
       } else if (part.type === "text-start") {
-        activeTextIndex = acc.parts.push({ type: "text", text: "" }) - 1;
+        const meta = mergeMetadata(undefined, part.providerMetadata);
+        activeTextIndex =
+          acc.parts.push({
+            type: "text",
+            text: "",
+            ...(meta ? { providerMetadata: meta } : {}),
+          }) - 1;
       } else if (part.type === "text-delta") {
         if (activeTextIndex < 0) {
           activeTextIndex = acc.parts.push({ type: "text", text: "" }) - 1;
         }
-        acc.parts[activeTextIndex].text += part.text;
+        const target = acc.parts[activeTextIndex];
+        if (target && target.type === "text") {
+          target.text += part.text;
+          const meta = mergeMetadata(
+            target.providerMetadata,
+            part.providerMetadata
+          );
+          if (meta) target.providerMetadata = meta;
+        }
       } else if (part.type === "text-end") {
+        if (activeTextIndex >= 0) {
+          const target = acc.parts[activeTextIndex];
+          if (target && target.type === "text") {
+            const meta = mergeMetadata(
+              target.providerMetadata,
+              part.providerMetadata
+            );
+            if (meta) target.providerMetadata = meta;
+          }
+        }
         activeTextIndex = -1;
+      } else if (part.type === "tool-call") {
+        sawToolCallInStep = true;
+        toolStepByCallId.set(part.toolCallId, currentToolStepIndex);
+        const meta = mergeMetadata(undefined, part.providerMetadata);
+        acc.parts.push({
+          type: "tool-call",
+          toolCallId: part.toolCallId,
+          toolName: part.toolName,
+          input: sanitizeJsonValue(part.input),
+          stepIndex: currentToolStepIndex,
+          ...(meta ? { providerMetadata: meta } : {}),
+        });
+      } else if (part.type === "tool-result") {
+        if (!seenToolResultIds.has(part.toolCallId)) {
+          seenToolResultIds.add(part.toolCallId);
+          acc.parts.push({
+            type: "tool-result",
+            toolCallId: part.toolCallId,
+            toolName: part.toolName,
+            output: sanitizeJsonValue(part.output),
+            stepIndex:
+              toolStepByCallId.get(part.toolCallId) ?? currentToolStepIndex,
+          });
+        }
+      } else if (part.type === "tool-error") {
+        if (!seenToolResultIds.has(part.toolCallId)) {
+          seenToolResultIds.add(part.toolCallId);
+          acc.parts.push({
+            type: "tool-result",
+            toolCallId: part.toolCallId,
+            toolName: part.toolName,
+            isError: true,
+            errorText: safeToolError(part.error, "Tool execution failed."),
+            stepIndex:
+              toolStepByCallId.get(part.toolCallId) ?? currentToolStepIndex,
+          });
+        }
+      } else if (part.type === "finish-step") {
+        if (typeof part.usage?.inputTokens === "number") {
+          acc.lastStepInputTokens = part.usage.inputTokens;
+        }
+        if (sawToolCallInStep) {
+          currentToolStepIndex++;
+          sawToolCallInStep = false;
+        }
       } else if (part.type === "finish") {
         acc.inputTokens = part.totalUsage?.inputTokens ?? null;
         acc.outputTokens = part.totalUsage?.outputTokens ?? null;
@@ -204,9 +355,18 @@ async function consumeAndPersist(opts: {
         ? "error"
         : "complete";
 
-  const nonEmptyParts = acc.parts.filter((p) => p.text.length > 0);
+  // Keep reasoning parts that have providerMetadata even when text is empty
+  // (e.g. Anthropic `redacted_thinking`), and keep all tool-call/result parts.
+  const nonEmptyParts = acc.parts.filter((p) => {
+    if (p.type === "text") return p.text.length > 0;
+    if (p.type === "reasoning") {
+      return p.text.length > 0 || Boolean(p.providerMetadata);
+    }
+    return true;
+  });
+
   const assistantText = nonEmptyParts
-    .filter((p) => p.type === "text")
+    .filter((p): p is Extract<StoredMessagePart, { type: "text" }> => p.type === "text")
     .map((p) => p.text)
     .join("");
 
@@ -215,12 +375,15 @@ async function consumeAndPersist(opts: {
       prisma.conversationMessage.update({
         where: { id: opts.assistantMessageId },
         data: {
-          parts: nonEmptyParts,
+          parts: nonEmptyParts as unknown as Prisma.InputJsonValue,
           status: finalStatus,
           error: finalStatus === "error" ? acc.errorMessage : null,
           inputTokens: acc.inputTokens,
+          lastStepInputTokens: acc.lastStepInputTokens ?? acc.inputTokens,
           outputTokens: acc.outputTokens,
           reasoningTokens: acc.reasoningTokens,
+          toolStepLimitReached: opts.loopState.toolStepLimitReached,
+          budgetLimitReached: opts.loopState.budgetLimitReached,
         },
       }),
       prisma.conversation.update({
@@ -328,6 +491,7 @@ export async function POST(req: NextRequest): Promise<Response> {
             status: true,
             modelId: true,
             inputTokens: true,
+            lastStepInputTokens: true,
             omittedTurns: true,
             truncatedItemIds: true,
             createdAt: true,
@@ -562,7 +726,10 @@ export async function POST(req: NextRequest): Promise<Response> {
     }
 
     const language = aiSettings?.language || "en";
-    const instructions = buildConversationInstructions(language);
+    const toolsEnabled = Boolean(resolved.record.supportsTools);
+    const instructions = buildConversationInstructions(language, new Date(), {
+      toolsEnabled,
+    });
 
     const effectiveCompaction = selectEffectiveCompaction(
       existingCompactions.map((c) => ({
@@ -699,6 +866,7 @@ export async function POST(req: NextRequest): Promise<Response> {
         .map((m) => ({
           role: m.role as "user" | "assistant",
           parts: m.parts,
+          modelId: m.modelId,
         })),
       ...trailingMessages,
     ];
@@ -720,18 +888,24 @@ export async function POST(req: NextRequest): Promise<Response> {
       })),
     ];
 
-    const { messages, omittedTurns, truncatedItemIds, maxOutputTokens } =
-      buildConversationMessages({
-        contextItems: contextItemsForPrompt,
-        summary: appliedSummary,
-        history: historyForPrompt,
-        contextLength: resolved.record.contextLength,
-        maxOutput: resolved.record.maxOutput,
-        providerKind: resolved.effectiveKind,
-        effort: resolved.effort,
-        instructions,
-        fits: !estimate.willCompact,
-      });
+    const {
+      messages,
+      omittedTurns,
+      truncatedItemIds,
+      maxOutputTokens,
+      compactionThreshold,
+    } = buildConversationMessages({
+      contextItems: contextItemsForPrompt,
+      summary: appliedSummary,
+      history: historyForPrompt,
+      contextLength: resolved.record.contextLength,
+      maxOutput: resolved.record.maxOutput,
+      providerKind: resolved.effectiveKind,
+      effort: resolved.effort,
+      instructions,
+      supportsTools: toolsEnabled,
+      fits: !estimate.willCompact,
+    });
 
     // Skip title generation when an existing title (including a rename) is present.
     const isFirstTurn = structuralFirstTurn && !existingConv?.title;
@@ -889,12 +1063,72 @@ export async function POST(req: NextRequest): Promise<Response> {
       });
     });
 
+    const loopState: LoopState = {
+      toolStepLimitReached: false,
+      budgetLimitReached: false,
+    };
+    const priorToolSteps = 0;
+    const stepBudget = createStepToolBudget(compactionThreshold);
+    const tools = toolsEnabled
+      ? buildToolSet({
+          userId,
+          compactionThreshold,
+          stepBudget,
+          scrapedCache: new Map<string, string>(),
+        })
+      : undefined;
+
     const result = streamText({
       model: resolved.model,
       instructions,
       messages,
       maxOutputTokens,
       abortSignal: controller.signal,
+      ...(tools
+        ? {
+            tools,
+            stopWhen: isStepCount(MAX_TOOL_STEPS - priorToolSteps + 1),
+            prepareStep: async ({ stepNumber, messages: stepMessages }) => {
+              const totalStepIndex = priorToolSteps + stepNumber;
+              if (totalStepIndex >= MAX_TOOL_STEPS) {
+                loopState.toolStepLimitReached = true;
+                return {
+                  toolChoice: "none" as const,
+                  messages: [
+                    ...stepMessages,
+                    {
+                      role: "user" as const,
+                      content: `You have reached the tool step limit (${MAX_TOOL_STEPS} steps). Do not call any more tools. Summarize your progress and answer with the information gathered so far.`,
+                    },
+                  ],
+                };
+              }
+
+              const estimatedStepTokens = estimateModelMessagesTokens(
+                instructions,
+                stepMessages
+              );
+              const remainingBudget = compactionThreshold - estimatedStepTokens;
+              if (remainingBudget <= 0) {
+                loopState.budgetLimitReached = true;
+                return {
+                  toolChoice: "none" as const,
+                  messages: [
+                    ...stepMessages,
+                    {
+                      role: "user" as const,
+                      content:
+                        "The conversation has reached its context budget limit. Do not call any more tools. Answer the user using the information gathered so far.",
+                    },
+                  ],
+                };
+              }
+
+              stepBudget.reset(remainingBudget);
+              return {};
+            },
+          }
+        : {}),
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       ...(resolved.providerOptions ? { providerOptions: resolved.providerOptions as any } : {}),
     });
@@ -910,11 +1144,14 @@ export async function POST(req: NextRequest): Promise<Response> {
       userText: titleUserText,
       isFirstTurn,
       controller,
+      loopState,
+      priorToolSteps,
     }).catch((err) => {
       console.error("[Chat] Failed to persist assistant message:", err);
       unregisterActiveGeneration(body.conversationId, controller);
     });
 
+    let lastStepInputTokens: number | null = null;
     const uiStream = toUIMessageStream({
       stream: result.stream,
       sendReasoning: true,
@@ -929,6 +1166,12 @@ export async function POST(req: NextRequest): Promise<Response> {
             truncatedItemIds,
           };
         }
+        if (part.type === "finish-step") {
+          if (typeof part.usage?.inputTokens === "number") {
+            lastStepInputTokens = part.usage.inputTokens;
+          }
+          return undefined;
+        }
         if (part.type === "finish") {
           return {
             modelId: resolved.record.id,
@@ -937,9 +1180,13 @@ export async function POST(req: NextRequest): Promise<Response> {
             omittedTurns,
             truncatedItemIds,
             inputTokens: part.totalUsage?.inputTokens ?? null,
+            lastStepInputTokens:
+              lastStepInputTokens ?? part.totalUsage?.inputTokens ?? null,
             outputTokens: part.totalUsage?.outputTokens ?? null,
             reasoningTokens:
               part.totalUsage?.outputTokenDetails?.reasoningTokens ?? null,
+            toolStepLimitReached: loopState.toolStepLimitReached,
+            budgetLimitReached: loopState.budgetLimitReached,
           };
         }
         return undefined;
