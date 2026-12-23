@@ -53,6 +53,11 @@ export function buildConversationMessages(opts: {
   providerKind: ProviderKind;
   effort: EffortLevel | null;
   instructions: string;
+  /**
+   * The request is known to fit (provider usage can say so when the rough
+   * estimate here, high for CJK, would not): never omit turns.
+   */
+  fits?: boolean;
 }): {
   messages: ModelMessage[];
   omittedTurns: number;
@@ -169,7 +174,7 @@ export function buildConversationMessages(opts: {
     );
     const isLatest = i === turns.length - 1;
 
-    if (isLatest || usedTokens + turnTokens <= remainingBudget) {
+    if (opts.fits || isLatest || usedTokens + turnTokens <= remainingBudget) {
       keptTurns.unshift(turn);
       usedTokens += turnTokens;
     } else {

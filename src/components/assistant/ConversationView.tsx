@@ -218,6 +218,8 @@ export function ConversationView({
       const json = await res.json().catch(() => null);
       const conv = json?.data as ConversationDetailDTO | undefined;
       if (!conv) return;
+      // The request settled while this poll was in flight: its answer is stale.
+      if (sendAcceptedRef.current || cancelledResponseRef.current) return;
       setServerActivity(conv.activity ?? null);
       if (conv.activity?.phase !== "compacting") {
         setContextItems(conv.contextItems);
@@ -627,6 +629,7 @@ export function ConversationView({
     status === "submitted" ||
     status === "streaming" ||
     dbStreaming ||
+    serverActivity !== null ||
     isCompacting;
 
   const isArticleAttached = useMemo(() => {

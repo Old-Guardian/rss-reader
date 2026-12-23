@@ -730,6 +730,7 @@ export async function POST(req: NextRequest): Promise<Response> {
         providerKind: resolved.effectiveKind,
         effort: resolved.effort,
         instructions,
+        fits: !estimate.willCompact,
       });
 
     // Skip title generation when an existing title (including a rename) is present.
