@@ -4,6 +4,7 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { lookupCapabilities, type ProviderKind } from "@/lib/ai/catalog";
 import { resolveServerCredentials } from "@/lib/ai/legacy-migration";
+import { effectiveProviderKind } from "@/lib/ai/provider-kind";
 import { effortSchema, reasoningStyleSchema } from "../../providers/helpers";
 
 const updateModelSchema = z.object({
@@ -48,7 +49,11 @@ export async function PATCH(
       }
 
       const caps = await lookupCapabilities(
-        existing.provider.kind as ProviderKind,
+        effectiveProviderKind(
+          existing.provider.kind as ProviderKind,
+          existing.provider.source,
+          lookupBaseUrl
+        ),
         lookupBaseUrl,
         existing.modelId
       );

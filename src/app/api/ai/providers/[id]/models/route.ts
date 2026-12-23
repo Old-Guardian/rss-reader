@@ -4,6 +4,7 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { lookupCapabilities, type ProviderKind } from "@/lib/ai/catalog";
 import { resolveServerCredentials } from "@/lib/ai/legacy-migration";
+import { effectiveProviderKind } from "@/lib/ai/provider-kind";
 import { effortSchema, reasoningStyleSchema } from "../../helpers";
 
 const createModelSchema = z.object({
@@ -63,7 +64,11 @@ export async function POST(
       parsed.supportsTools !== undefined;
 
     const caps = await lookupCapabilities(
-      provider.kind as ProviderKind,
+      effectiveProviderKind(
+        provider.kind as ProviderKind,
+        provider.source,
+        lookupBaseUrl
+      ),
       lookupBaseUrl,
       parsed.modelId
     );

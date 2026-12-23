@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { getAppSetting, SETTING_KEYS } from "@/lib/settings";
 import { lookupCapabilities, type ProviderKind } from "./catalog";
 import { availableEfforts } from "./effort";
+import { effectiveProviderKind, isOfficialOpenAIBaseUrl } from "./provider-kind";
 
 export interface ServerCredentials {
   apiKey: string | null;
@@ -107,14 +108,21 @@ export async function ensureServerProviders(userId: string): Promise<{
   });
 }
 
-function isOfficialOpenAIBaseUrl(url: string | null | undefined): boolean {
-  if (!url || !url.trim()) return true;
-  try {
-    const parsed = new URL(url.trim());
-    return parsed.hostname.toLowerCase() === "api.openai.com";
-  } catch {
-    return false;
+/**
+ * Resolve the effective runtime provider kind, reading live server credentials
+ * for server providers so env changes take effect without a DB update.
+ */
+export async function resolveEffectiveProviderKind(provider: {
+  kind: string;
+  source: string;
+  baseUrl: string | null;
+}): Promise<ProviderKind> {
+  const kind = provider.kind as ProviderKind;
+  if (kind === "openai" && provider.source === "server") {
+    const creds = await resolveServerCredentials("openai");
+    return effectiveProviderKind(kind, provider.source, creds.baseUrl);
   }
+  return effectiveProviderKind(kind, provider.source, provider.baseUrl);
 }
 
 function pickInitialDefaultEffort(caps: {
@@ -184,7 +192,7 @@ export async function ensureRegistry(userId: string): Promise<void> {
   const targetKindForModels: ProviderKind | null = hasLegacyOpenAI
     ? openaiKind
     : serverIds.openaiId
-      ? "openai"
+      ? effectiveProviderKind("openai", "server", process.env.OPENAI_BASE_URL || null)
       : null;
 
   const targetBaseUrlForModels = hasLegacyOpenAI
