@@ -1,5 +1,6 @@
 import type { ReasoningStyle } from "@/lib/ai/catalog";
 import type { EffortLevel } from "@/lib/ai/effort";
+import type { UIMessage } from "ai";
 
 export interface CurrentArticleInfo {
   id: string;
@@ -10,12 +11,22 @@ export interface CurrentArticleInfo {
 
 export interface ContextItemDTO {
   id: string;
+  messageId: string | null;
   kind: string;
   articleId: string | null;
   title: string;
   url: string | null;
   sourceName: string | null;
   createdAt: string;
+}
+
+export interface ArticleSearchResult {
+  id: string;
+  title: string;
+  url: string;
+  sourceName: string | null;
+  isSaved: boolean;
+  estimatedTokens: number;
 }
 
 export interface ConversationSummaryDTO {
@@ -31,12 +42,15 @@ export interface AssistantMessageMetadata {
   modelLabel?: string | null;
   effort?: string | null;
   omittedTurns?: number;
+  truncatedItemIds?: string[];
   inputTokens?: number | null;
   outputTokens?: number | null;
   reasoningTokens?: number | null;
   status?: "streaming" | "complete" | "stopped" | "error";
   error?: string | null;
 }
+
+export type AssistantUIMessage = UIMessage<AssistantMessageMetadata>;
 
 export interface ConversationMessageDTO {
   id: string;
@@ -52,6 +66,7 @@ export interface ConversationMessageDTO {
   outputTokens: number | null;
   reasoningTokens: number | null;
   omittedTurns: number;
+  truncatedItemIds: string[];
   createdAt: string;
 }
 
@@ -91,6 +106,8 @@ export const PRESET_PROMPTS = [
   { label: "Simplify", q: "Explain this article in simple terms." },
   { label: "Why it matters", q: "Why does this matter and who is affected?" },
 ] as const;
+
+export const MAX_ATTACHED_ARTICLES = 10;
 
 export const MIN_SIDEBAR_WIDTH = 320;
 export const MAX_SIDEBAR_WIDTH = 640;

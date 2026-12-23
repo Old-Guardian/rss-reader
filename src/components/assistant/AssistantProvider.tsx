@@ -10,8 +10,10 @@ import {
   type ReactNode,
 } from "react";
 import { useKeyboardShortcuts } from "@/lib/hooks/useKeyboardShortcuts";
+import { toast } from "sonner";
 import {
   DEFAULT_SIDEBAR_WIDTH,
+  MAX_ATTACHED_ARTICLES,
   MAX_SIDEBAR_WIDTH,
   MIN_SIDEBAR_WIDTH,
   type CurrentArticleInfo,
@@ -107,12 +109,16 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const [removedAutoIds, setRemovedAutoIds] = useState<Set<string>>(() => new Set());
 
   // A new, unsent conversation automatically follows the current article unless
-  // the user removed that article's chip. Later turns only attach manually.
+  // the user removed that article's chip; @-mentioned articles stay attached
+  // both there and in existing conversations.
   const pendingAttachments = useMemo(() => {
     if (!isNewConversation) return manualAttachments;
-    return currentArticle && !removedAutoIds.has(currentArticle.id)
-      ? [currentArticle]
-      : [];
+    const auto =
+      currentArticle && !removedAutoIds.has(currentArticle.id)
+        ? [currentArticle]
+        : [];
+    const seen = new Set(auto.map((a) => a.id));
+    return [...auto, ...manualAttachments.filter((a) => !seen.has(a.id))];
   }, [isNewConversation, currentArticle, removedAutoIds, manualAttachments]);
 
   const restoreAuto = useCallback((articleId: string) => {
@@ -149,24 +155,26 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
 
   const attachPending = useCallback(
     (article: CurrentArticleInfo) => {
-      if (isNewConversation) {
-        restoreAuto(article.id);
+      if (pendingAttachments.some((a) => a.id === article.id)) return;
+      if (pendingAttachments.length >= MAX_ATTACHED_ARTICLES) {
+        toast.error(
+          `A message can attach at most ${MAX_ATTACHED_ARTICLES} articles.`
+        );
         return;
       }
       setManualAttachments((prev) =>
         prev.some((a) => a.id === article.id) ? prev : [...prev, article]
       );
     },
-    [isNewConversation, restoreAuto]
+    [pendingAttachments]
   );
 
   const removePending = useCallback(
     (articleId: string) => {
+      setManualAttachments((prev) => prev.filter((a) => a.id !== articleId));
       if (isNewConversation) {
         setRemovedAutoIds((prev) => new Set(prev).add(articleId));
-        return;
       }
-      setManualAttachments((prev) => prev.filter((a) => a.id !== articleId));
     },
     [isNewConversation]
   );
