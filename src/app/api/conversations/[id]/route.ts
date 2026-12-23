@@ -2,7 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { abortActiveGeneration } from "@/lib/ai/conversation/active";
+import {
+  abortActiveGeneration,
+  getActiveConversationActivity,
+} from "@/lib/ai/conversation/active";
+import {
+  estimateTokens,
+  selectEffectiveCompaction,
+} from "@/lib/ai/conversation/budget";
 
 const STALE_STREAMING_MS = 10 * 60 * 1000;
 
@@ -39,6 +46,7 @@ export async function GET(
             title: true,
             url: true,
             sourceName: true,
+            estimatedTokens: true,
             createdAt: true,
           },
         },
@@ -62,11 +70,57 @@ export async function GET(
             createdAt: true,
           },
         },
+        compactions: {
+          select: {
+            id: true,
+            throughMessageId: true,
+            summary: true,
+            modelLabel: true,
+            effort: true,
+            inputTokens: true,
+            outputTokens: true,
+            reasoningTokens: true,
+            createdAt: true,
+            throughMessage: { select: { seq: true } },
+          },
+        },
       },
     });
 
     if (!conv) {
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    // Lazily backfill estimatedTokens for legacy context items without loading
+    // item contents on normal polls.
+    const missingTokenIds = conv.contextItems
+      .filter((item) => item.estimatedTokens === null)
+      .map((item) => item.id);
+
+    if (missingTokenIds.length > 0) {
+      const contents = await prisma.conversationContextItem.findMany({
+        where: { id: { in: missingTokenIds }, conversationId: conv.id },
+        select: { id: true, content: true },
+      });
+      const computed = contents.map((row) => ({
+        id: row.id,
+        estimatedTokens: estimateTokens(row.content),
+      }));
+      if (computed.length > 0) {
+        await prisma.$transaction(
+          computed.map((row) =>
+            prisma.conversationContextItem.update({
+              where: { id: row.id },
+              data: { estimatedTokens: row.estimatedTokens },
+            })
+          )
+        );
+        const byId = new Map(computed.map((r) => [r.id, r.estimatedTokens]));
+        for (const item of conv.contextItems) {
+          const val = byId.get(item.id);
+          if (val !== undefined) item.estimatedTokens = val;
+        }
+      }
     }
 
     // Expire any stale "streaming" messages older than 10 minutes (I6)
@@ -88,7 +142,39 @@ export async function GET(
       }
     }
 
-    return NextResponse.json({ data: conv });
+    const effective = selectEffectiveCompaction(
+      conv.compactions.map((c) => ({
+        id: c.id,
+        throughMessageId: c.throughMessageId,
+        throughSeq: c.throughMessage.seq,
+        summary: c.summary,
+        modelLabel: c.modelLabel,
+        effort: c.effort,
+        inputTokens: c.inputTokens,
+        outputTokens: c.outputTokens,
+        reasoningTokens: c.reasoningTokens,
+        createdAt: c.createdAt,
+      })),
+      Infinity
+    );
+
+    const activity = getActiveConversationActivity(conv.id);
+
+    return NextResponse.json({
+      data: {
+        id: conv.id,
+        title: conv.title,
+        createdAt: conv.createdAt,
+        lastMessageAt: conv.lastMessageAt,
+        contextItems: conv.contextItems.map((item) => ({
+          ...item,
+          estimatedTokens: item.estimatedTokens ?? 0,
+        })),
+        messages: conv.messages,
+        compaction: effective,
+        activity,
+      },
+    });
   } catch (error) {
     console.error("Get conversation error:", error);
     return NextResponse.json(

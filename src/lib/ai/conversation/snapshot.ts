@@ -1,5 +1,6 @@
 import * as cheerio from "cheerio";
 import { prisma } from "@/lib/prisma";
+import { estimateTokens } from "./budget";
 
 const MAX_SNAPSHOT_CHARS = 1_000_000;
 
@@ -34,6 +35,7 @@ export interface PreparedArticleSnapshot {
   url: string | null;
   sourceName: string | null;
   content: string;
+  estimatedTokens: number;
 }
 
 /**
@@ -70,13 +72,15 @@ export async function prepareArticleSnapshots(
     const a = byId.get(id);
     if (!a) return [];
     const raw = a.content || a.summary || "";
+    const content = htmlToPlainText(raw);
     return [
       {
         articleId: a.id,
         title: a.title,
         url: a.url || null,
         sourceName: a.feed.title || null,
-        content: htmlToPlainText(raw),
+        content,
+        estimatedTokens: estimateTokens(content),
       },
     ];
   });

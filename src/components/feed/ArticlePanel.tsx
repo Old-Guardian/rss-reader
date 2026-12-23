@@ -43,6 +43,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { isSafeUrl } from "@/lib/utils/url-validator";
 import { sanitizeArticleHtml } from "@/lib/article-html";
 import { useAssistant } from "@/components/assistant/AssistantProvider";
+import { estimateArticleTokens } from "@/lib/ai/conversation/budget";
 import { toast } from "sonner";
 
 const TRANSLATE_LANGUAGES = [
@@ -262,6 +263,7 @@ export const ArticlePanel = memo(function ArticlePanel({
       title: article.title,
       url: article.url || null,
       sourceName: article.feed?.title || null,
+      estimatedTokens: estimateArticleTokens(article.content || article.summary || ""),
     });
   }, [article, setCurrentArticle]);
 
@@ -314,6 +316,15 @@ export const ArticlePanel = memo(function ArticlePanel({
           setFullContent(fetched);
         } else if (!ownContent) {
           setFullContent(fetched || null);
+        }
+        if (typeof data.data?.estimatedTokens === "number") {
+          setCurrentArticle({
+            id: article.id,
+            title: article.title,
+            url: article.url || null,
+            sourceName: article.feed?.title || null,
+            estimatedTokens: data.data.estimatedTokens,
+          });
         }
       })
       .catch(() => {
@@ -965,6 +976,9 @@ export const ArticlePanel = memo(function ArticlePanel({
                         title: article.title,
                         url: article.url || null,
                         sourceName: article.feed?.title || null,
+                        estimatedTokens: estimateArticleTokens(
+                          fullContent || article.content || article.summary || ""
+                        ),
                       }
                     : undefined
                 )

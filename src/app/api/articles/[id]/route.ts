@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { scrapeFullText } from "@/lib/rss/scraper";
+import { estimateArticleTokens } from "@/lib/ai/conversation/budget";
 
 const SCRAPE_MIN_IMPROVEMENT = 500;
 
@@ -63,6 +64,7 @@ export async function GET(
         feed: article.feed,
         isRead: article.readArticles.length > 0,
         isBookmarked: article.bookmarks.length > 0,
+        estimatedTokens: estimateArticleTokens(content || article.summary || ""),
         createdAt: article.createdAt,
       },
     });

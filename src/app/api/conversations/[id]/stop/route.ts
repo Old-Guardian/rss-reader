@@ -23,8 +23,8 @@ export async function POST(
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
     }
 
-    const stopped = await stopActiveGeneration(conv.id);
-    return NextResponse.json({ data: { stopped } });
+    const result = await stopActiveGeneration(conv.id);
+    return NextResponse.json({ data: result });
   } catch (error) {
     console.error("Stop conversation error:", error);
     return NextResponse.json(

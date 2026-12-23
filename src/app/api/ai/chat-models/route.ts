@@ -4,6 +4,7 @@ import {
   getChatModelDefault,
   listProviders,
 } from "@/lib/ai/registry";
+import { effectiveProviderKind } from "@/lib/ai/provider-kind";
 
 export async function GET(): Promise<NextResponse> {
   const session = await auth();
@@ -32,6 +33,7 @@ export async function GET(): Promise<NextResponse> {
               effortValues: m.effortValues,
               defaultEffort: m.defaultEffort,
               maxOutput: m.maxOutput,
+              effectiveKind: effectiveProviderKind(p.kind, p.source, p.baseUrl),
             })),
           })),
         default: defaultModel,

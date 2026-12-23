@@ -1,4 +1,4 @@
-import type { ReasoningStyle } from "@/lib/ai/catalog";
+import type { ProviderKind, ReasoningStyle } from "@/lib/ai/catalog";
 import type { EffortLevel } from "@/lib/ai/effort";
 import type { UIMessage } from "ai";
 
@@ -7,6 +7,7 @@ export interface CurrentArticleInfo {
   title: string;
   url: string | null;
   sourceName: string | null;
+  estimatedTokens?: number;
 }
 
 export interface ContextItemDTO {
@@ -17,6 +18,7 @@ export interface ContextItemDTO {
   title: string;
   url: string | null;
   sourceName: string | null;
+  estimatedTokens: number;
   createdAt: string;
 }
 
@@ -38,6 +40,8 @@ export interface ConversationSummaryDTO {
 }
 
 export interface AssistantMessageMetadata {
+  seq?: number;
+  createdAt?: string;
   modelId?: string | null;
   modelLabel?: string | null;
   effort?: string | null;
@@ -70,6 +74,40 @@ export interface ConversationMessageDTO {
   createdAt: string;
 }
 
+export interface ConversationCompactionDTO {
+  id: string;
+  throughMessageId: string;
+  throughSeq: number;
+  summary: string;
+  modelLabel: string | null;
+  effort: string | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  reasoningTokens: number | null;
+  createdAt: string;
+}
+
+export interface PendingArticleRefDTO {
+  id: string;
+  title: string;
+  url: string | null;
+  sourceName: string | null;
+  estimatedTokens: number;
+}
+
+export interface PendingChatRequestDTO {
+  action: "send" | "edit" | "regenerate";
+  targetMessageId: string | null;
+  text: string;
+  attachArticles: PendingArticleRefDTO[];
+  keepContextItemIds: string[];
+}
+
+export interface ConversationActivityDTO {
+  phase: "compacting" | "generating";
+  pending: PendingChatRequestDTO | null;
+}
+
 export interface ConversationDetailDTO {
   id: string;
   title: string | null;
@@ -77,6 +115,8 @@ export interface ConversationDetailDTO {
   lastMessageAt: string;
   contextItems: ContextItemDTO[];
   messages: ConversationMessageDTO[];
+  compaction: ConversationCompactionDTO | null;
+  activity: ConversationActivityDTO | null;
 }
 
 export interface ChatModelDTO {
@@ -88,6 +128,7 @@ export interface ChatModelDTO {
   effortValues: string[];
   defaultEffort: string;
   maxOutput: number | null;
+  effectiveKind: ProviderKind;
 }
 
 export interface ChatProviderDTO {

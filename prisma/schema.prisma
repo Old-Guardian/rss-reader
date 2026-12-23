@@ -417,9 +417,10 @@ model AIModel {
   capabilitySource String   @default("catalog") // "catalog" | "manual"
   defaultEffort    String   @default("medium") // "off" | "low" | "medium" | "high"
 
-  provider             AIProvider            @relation(fields: [providerId], references: [id], onDelete: Cascade)
-  taskSettings         AITaskSetting[]
-  conversationMessages ConversationMessage[]
+  provider              AIProvider               @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  taskSettings          AITaskSetting[]
+  conversationMessages  ConversationMessage[]
+  conversationCompactions ConversationCompaction[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -451,6 +452,7 @@ model Conversation {
   user         User                      @relation(fields: [userId], references: [id], onDelete: Cascade)
   messages     ConversationMessage[]
   contextItems ConversationContextItem[]
+  compactions  ConversationCompaction[]
 
   @@index([userId, lastMessageAt])
 }
@@ -473,9 +475,10 @@ model ConversationMessage {
   truncatedItemIds String[] @default([]) // context item ids cut to fit when this reply was generated
   createdAt       DateTime @default(now())
 
-  conversation Conversation             @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  model        AIModel?                 @relation(fields: [modelId], references: [id], onDelete: SetNull)
+  conversation Conversation              @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  model        AIModel?                  @relation(fields: [modelId], references: [id], onDelete: SetNull)
   contextItems ConversationContextItem[]
+  compactions  ConversationCompaction[]
 
   @@unique([conversationId, seq])
 }
@@ -489,8 +492,9 @@ model ConversationContextItem {
   title          String
   url            String?
   sourceName     String?
-  content        String   @db.Text
-  createdAt      DateTime @default(now())
+  content         String   @db.Text
+  estimatedTokens Int?
+  createdAt       DateTime @default(now())
 
   conversation Conversation        @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   message      ConversationMessage? @relation(fields: [messageId], references: [id], onDelete: Cascade)
@@ -499,4 +503,26 @@ model ConversationContextItem {
   @@index([conversationId])
   @@index([messageId])
   @@index([articleId])
+}
+
+model ConversationCompaction {
+  id               String   @id @default(cuid())
+  conversationId   String
+  throughMessageId String   // last message covered (inclusive); cascade when discarded
+  summary          String   @db.Text
+  modelId          String?  // AIModel.id, set null on model delete
+  modelLabel       String?  // "<provider name> / <model ID>" snapshot for display
+  effort           String?
+  inputTokens      Int?
+  outputTokens     Int?
+  reasoningTokens  Int?
+  createdAt        DateTime @default(now())
+
+  conversation   Conversation        @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  throughMessage ConversationMessage @relation(fields: [throughMessageId], references: [id], onDelete: Cascade)
+  model          AIModel?            @relation(fields: [modelId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId, createdAt])
+  @@index([throughMessageId])
+  @@index([modelId])
 }

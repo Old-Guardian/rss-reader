@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import type { Prisma } from "@prisma/client";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { estimateTokens } from "@/lib/ai/conversation/prompt";
+import { estimateArticleTokens } from "@/lib/ai/conversation/budget";
 
 const MAX_RESULTS = 10;
 const MAX_QUERY_CHARS = 200;
@@ -20,29 +20,15 @@ type SearchArticle = Prisma.ArticleGetPayload<{
   select: typeof ARTICLE_SEARCH_SELECT;
 }>;
 
-/**
- * Cheap HTML-to-text strip for token estimates while typing. The real
- * snapshot uses cheerio; this only needs to be close enough and stay cheap.
- */
-function stripHtmlLite(raw: string): string {
-  return raw
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<[^>]*>/g, " ");
-}
-
-function estimatedArticleTokens(article: SearchArticle): number {
-  const raw = article.content || article.summary || "";
-  return estimateTokens(stripHtmlLite(raw));
-}
-
 function toSearchResult(article: SearchArticle) {
+  const raw = article.content || article.summary || "";
   return {
     id: article.id,
     title: article.title,
     url: article.url,
     sourceName: article.feed.title || null,
     isSaved: Boolean(article.feed.isSystem),
-    estimatedTokens: estimatedArticleTokens(article),
+    estimatedTokens: estimateArticleTokens(raw),
   };
 }
 
