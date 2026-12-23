@@ -2,42 +2,33 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport, type UIMessage } from "ai";
-import {
-  AlertTriangle,
-  ArrowUp,
-  ChevronRight,
-  FileText,
-  Loader2,
-  Paperclip,
-  Square,
-  X,
-} from "lucide-react";
+import { DefaultChatTransport } from "ai";
+import { AlertTriangle, Loader2, Paperclip } from "lucide-react";
 import { toast } from "sonner";
-import { cn } from "@/lib/utils";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import {
-  ALL_EFFORTS,
   availableEfforts,
   effortLabel,
   resolveEffort,
   type EffortLevel,
 } from "@/lib/ai/effort";
 import { useAssistant } from "./AssistantProvider";
-import { renderMarkdown } from "./markdown";
+import { Composer, type ComposerChip } from "./Composer";
+import { MessageBubble } from "./MessageBubble";
 import {
+  MAX_ATTACHED_ARTICLES,
   PRESET_PROMPTS,
-  type AssistantMessageMetadata,
+  type AssistantUIMessage,
   type ChatModelDTO,
   type ChatModelsData,
   type ContextItemDTO,
   type ConversationDetailDTO,
   type ConversationMessageDTO,
+  type CurrentArticleInfo,
 } from "./types";
 
 const STOP_RETRY_ATTEMPTS = 6;
 const STOP_RETRY_DELAY_MS = 200;
-
-type AssistantUIMessage = UIMessage<AssistantMessageMetadata>;
 
 function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
   const parts: AssistantUIMessage["parts"] = [];
@@ -60,6 +51,7 @@ function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
       modelLabel: m.modelLabel,
       effort: m.effort,
       omittedTurns: m.omittedTurns,
+      truncatedItemIds: m.truncatedItemIds ?? [],
       inputTokens: m.inputTokens,
       outputTokens: m.outputTokens,
       reasoningTokens: m.reasoningTokens,
@@ -68,6 +60,25 @@ function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
     },
   };
 }
+
+function getMessageText(message: AssistantUIMessage): string {
+  return message.parts
+    .filter((p): p is { type: "text"; text: string } => p.type === "text")
+    .map((p) => p.text)
+    .join("");
+}
+
+function cloneMessages(messages: AssistantUIMessage[]): AssistantUIMessage[] {
+  return messages.map((m) => ({
+    ...m,
+    parts: m.parts.map((p) => ({ ...p })) as AssistantUIMessage["parts"],
+    metadata: m.metadata ? { ...m.metadata } : undefined,
+  }));
+}
+
+type PendingConfirmAction =
+  | { kind: "edit"; messageId: string; text: string }
+  | { kind: "regenerate"; messageId: string };
 
 export function ConversationView({
   conversationId,
@@ -102,16 +113,65 @@ export function ConversationView({
     effort: string | null;
   } | null>(null);
 
-  const scrollEndRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  // Edit mode state: the message being edited, its source context items, which
+  // of those are kept, and newly @-attached articles for the edited message.
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editSourceItems, setEditSourceItems] = useState<ContextItemDTO[]>([]);
+  const [editKeptIds, setEditKeptIds] = useState<Set<string>>(() => new Set());
+  const [editNewAttachments, setEditNewAttachments] = useState<
+    CurrentArticleInfo[]
+  >([]);
+  const savedDraftRef = useRef<{ input: string } | null>(null);
+  const [confirmAction, setConfirmAction] = useState<PendingConfirmAction | null>(
+    null
+  );
 
-  // Set per send: whether the server accepted it (started a reply).
+  const scrollEndRef = useRef<HTMLDivElement>(null);
+  const mentionMenuOpenRef = useRef(false);
+  const handleMentionMenuOpenChange = useCallback((open: boolean) => {
+    mentionMenuOpenRef.current = open;
+  }, []);
+
+  // Set per send/edit/regenerate: which request is in flight and whether the
+  // server accepted it (started a reply).
   const sendAcceptedRef = useRef(false);
+  const requestKindRef = useRef<"send" | "edit" | "regenerate">("send");
+
+  const finishEdit = useCallback(() => {
+    const saved = savedDraftRef.current;
+    savedDraftRef.current = null;
+    setEditingMessageId(null);
+    setEditSourceItems([]);
+    setEditKeptIds(new Set());
+    setEditNewAttachments([]);
+    if (saved) setInput(saved.input);
+  }, []);
+
+  // Items are saved with the message, before the reply starts: show them while
+  // it streams. Messages are left alone, useChat owns them until it finishes.
+  const refreshContextItems = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/conversations/${conversationId}`);
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json?.data) setContextItems(json.data.contextItems);
+    } catch {
+      /* loadConversation runs once the reply finishes */
+    }
+  }, [conversationId]);
+
   const acceptSend = useCallback(() => {
     sendAcceptedRef.current = true;
-    markConversationCreated();
-    clearPending();
-  }, [markConversationCreated, clearPending]);
+    void refreshContextItems();
+    const kind = requestKindRef.current;
+    if (kind === "send") {
+      markConversationCreated();
+      clearPending();
+    } else if (kind === "edit") {
+      // Restore the draft that was set aside when editing started.
+      finishEdit();
+    }
+  }, [markConversationCreated, clearPending, finishEdit, refreshContextItems]);
 
   const transport = useMemo(
     () =>
@@ -123,26 +183,81 @@ export function ConversationView({
           return res;
         },
         // Attachments and model choice travel in the per-send `body` option:
-        // handleSend captures them before any re-render can change state.
-        prepareSendMessagesRequest: ({ messages: outgoing, body }) => {
-          const last = outgoing[outgoing.length - 1];
+        // handlers capture them before any re-render can change state.
+        prepareSendMessagesRequest: ({ messages: outgoing, body, messageId }) => {
+          const action =
+            typeof body?.action === "string" ? body.action : "send";
+          const modelId =
+            typeof body?.modelId === "string" && body.modelId
+              ? body.modelId
+              : null;
+          const effort =
+            typeof body?.effort === "string" && body.effort ? body.effort : null;
           const attachArticleIds = Array.isArray(body?.attachArticleIds)
             ? (body.attachArticleIds as unknown[]).filter(
                 (id): id is string => typeof id === "string"
               )
             : [];
-          const modelId =
-            typeof body?.modelId === "string" && body.modelId ? body.modelId : null;
-          const effort =
-            typeof body?.effort === "string" && body.effort ? body.effort : null;
+
+          if (action === "edit") {
+            const targetId =
+              typeof body?.messageId === "string" && body.messageId
+                ? body.messageId
+                : messageId;
+            const keepContextItemIds = Array.isArray(body?.keepContextItemIds)
+              ? (body.keepContextItemIds as unknown[]).filter(
+                  (id): id is string => typeof id === "string"
+                )
+              : [];
+            const last = outgoing[outgoing.length - 1];
+            return {
+              body: {
+                conversationId,
+                action: "edit",
+                messageId: targetId,
+                message: {
+                  id: last.id,
+                  role: "user",
+                  parts: last.parts.filter(
+                    (p): p is { type: "text"; text: string } =>
+                      p.type === "text"
+                  ),
+                },
+                keepContextItemIds,
+                ...(attachArticleIds.length > 0 ? { attachArticleIds } : {}),
+                ...(modelId ? { modelId } : {}),
+                ...(effort ? { effort } : {}),
+              },
+            };
+          }
+
+          if (action === "regenerate") {
+            const targetId =
+              typeof body?.messageId === "string" && body.messageId
+                ? body.messageId
+                : messageId;
+            return {
+              body: {
+                conversationId,
+                action: "regenerate",
+                messageId: targetId,
+                ...(modelId ? { modelId } : {}),
+                ...(effort ? { effort } : {}),
+              },
+            };
+          }
+
+          const last = outgoing[outgoing.length - 1];
           return {
             body: {
               conversationId,
+              action: "send",
               message: {
                 id: last.id,
                 role: "user",
                 parts: last.parts.filter(
-                  (p): p is { type: "text"; text: string } => p.type === "text"
+                  (p): p is { type: "text"; text: string } =>
+                    p.type === "text"
                 ),
               },
               ...(attachArticleIds.length > 0 ? { attachArticleIds } : {}),
@@ -155,18 +270,26 @@ export function ConversationView({
     [conversationId, acceptSend]
   );
 
-  const { messages, setMessages, sendMessage, status, stop, error, clearError } =
-    useChat<AssistantUIMessage>({
-      id: conversationId,
-      transport,
-      onFinish: () => {
-        // Refresh metadata/context items from server once finished
-        void loadConversation(false);
-      },
-      onError: (err) => {
-        toast.error(err.message || "AI request failed");
-      },
-    });
+  const {
+    messages,
+    setMessages,
+    sendMessage,
+    regenerate,
+    status,
+    stop,
+    error,
+    clearError,
+  } = useChat<AssistantUIMessage>({
+    id: conversationId,
+    transport,
+    onFinish: () => {
+      // Refresh metadata/context items from server once finished
+      void loadConversation(false);
+    },
+    onError: (err) => {
+      toast.error(err.message || "AI request failed");
+    },
+  });
 
   const statusRef = useRef(status);
   useEffect(() => {
@@ -345,6 +468,172 @@ export function ConversationView({
     );
   }, [currentArticle, contextItems, pendingAttachments]);
 
+  // Context items belong to the user message they were saved with; legacy
+  // NULL owners belong to the conversation's first user message.
+  const contextItemsByMessage = useMemo(() => {
+    const firstUserId = messages.find((m) => m.role === "user")?.id ?? null;
+    const map = new Map<string, ContextItemDTO[]>();
+    for (const item of contextItems) {
+      const ownerId = item.messageId ?? firstUserId;
+      if (!ownerId) continue;
+      const list = map.get(ownerId);
+      if (list) list.push(item);
+      else map.set(ownerId, [item]);
+    }
+    return map;
+  }, [contextItems, messages]);
+
+  const truncatedItemIds = useMemo(() => {
+    const latestAssistant = [...messages]
+      .reverse()
+      .find((m) => m.role === "assistant");
+    return new Set(latestAssistant?.metadata?.truncatedItemIds ?? []);
+  }, [messages]);
+
+  const editKeptItems = useMemo(
+    () => editSourceItems.filter((item) => editKeptIds.has(item.id)),
+    [editSourceItems, editKeptIds]
+  );
+
+  const composerChips = useMemo<ComposerChip[]>(() => {
+    if (editingMessageId) {
+      return [
+        ...editKeptItems.map((item) => ({
+          key: `ctx:${item.id}`,
+          title: item.title,
+          kind: "context" as const,
+          articleId: item.articleId,
+          originalDeleted: item.articleId === null,
+        })),
+        ...editNewAttachments.map((article) => ({
+          key: `article:${article.id}`,
+          title: article.title,
+          kind: "pending" as const,
+          articleId: article.id,
+          article,
+        })),
+      ];
+    }
+    return pendingAttachments.map((article) => ({
+      key: `article:${article.id}`,
+      title: article.title,
+      kind: "pending" as const,
+      articleId: article.id,
+      article,
+    }));
+  }, [editingMessageId, editKeptItems, editNewAttachments, pendingAttachments]);
+
+  // Articles already attached to a remaining message (or pending chip): the @
+  // menu marks these as attached and selecting one only inserts its text.
+  const attachedArticleIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (editingMessageId) {
+      const targetIndex = messages.findIndex(
+        (m) => m.id === editingMessageId
+      );
+      const earlierIds = new Set(
+        targetIndex >= 0
+          ? messages.slice(0, targetIndex).map((m) => m.id)
+          : []
+      );
+      const firstUserId = messages.find((m) => m.role === "user")?.id ?? null;
+      for (const item of contextItems) {
+        if (!item.articleId) continue;
+        const ownerId = item.messageId ?? firstUserId;
+        if (ownerId && earlierIds.has(ownerId)) ids.add(item.articleId);
+      }
+      for (const item of editKeptItems) {
+        if (item.articleId) ids.add(item.articleId);
+      }
+      for (const article of editNewAttachments) ids.add(article.id);
+    } else {
+      for (const item of contextItems) {
+        if (item.articleId) ids.add(item.articleId);
+      }
+      for (const article of pendingAttachments) ids.add(article.id);
+    }
+    return ids;
+  }, [
+    editingMessageId,
+    messages,
+    contextItems,
+    editKeptItems,
+    editNewAttachments,
+    pendingAttachments,
+  ]);
+
+  const handleAttachArticle = useCallback(
+    (article: CurrentArticleInfo) => {
+      if (editingMessageId) {
+        if (attachedArticleIds.has(article.id)) return;
+        if (
+          editKeptIds.size + editNewAttachments.length >=
+          MAX_ATTACHED_ARTICLES
+        ) {
+          toast.error(
+            `A message can attach at most ${MAX_ATTACHED_ARTICLES} articles.`
+          );
+          return;
+        }
+        setEditNewAttachments((prev) =>
+          prev.some((item) => item.id === article.id)
+            ? prev
+            : [...prev, article]
+        );
+        return;
+      }
+      if (contextItems.some((item) => item.articleId === article.id)) return;
+      attachPending(article, true);
+    },
+    [
+      editingMessageId,
+      attachedArticleIds,
+      contextItems,
+      editKeptIds,
+      editNewAttachments,
+      attachPending,
+    ]
+  );
+
+  const handleRemoveChip = useCallback(
+    (key: string) => {
+      if (editingMessageId) {
+        if (key.startsWith("ctx:")) {
+          const itemId = key.slice(4);
+          setEditKeptIds((prev) => {
+            if (!prev.has(itemId)) return prev;
+            const next = new Set(prev);
+            next.delete(itemId);
+            return next;
+          });
+        } else if (key.startsWith("article:")) {
+          const articleId = key.slice(8);
+          setEditNewAttachments((prev) =>
+            prev.filter((article) => article.id !== articleId)
+          );
+        }
+        return;
+      }
+      if (key.startsWith("article:")) {
+        removePending(key.slice(8));
+      }
+    },
+    [editingMessageId, removePending]
+  );
+
+  // Undo brought a deleted mention back, so its chip returns too.
+  const handleRestoreChip = useCallback(
+    (key: string, article?: CurrentArticleInfo) => {
+      const itemId = key.startsWith("ctx:") ? key.slice(4) : null;
+      if (itemId && editSourceItems.some((item) => item.id === itemId)) {
+        setEditKeptIds((prev) => new Set(prev).add(itemId));
+      } else if (article) {
+        handleAttachArticle(article);
+      }
+    },
+    [editSourceItems, handleAttachArticle]
+  );
+
   const handleSend = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
@@ -356,6 +645,7 @@ export function ConversationView({
       const attachArticleIds = pendingAttachments.map((a) => a.id);
       const messageId = crypto.randomUUID?.() ?? `msg-${Date.now()}`;
       sendAcceptedRef.current = false;
+      requestKindRef.current = "send";
 
       try {
         await sendMessage(
@@ -394,6 +684,158 @@ export function ConversationView({
       selectedEffort,
     ]
   );
+
+  const handleEditSubmit = useCallback(
+    async (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed || isBusy || !editingMessageId) return;
+
+      clearError();
+      const targetId = editingMessageId;
+      const snapshot = cloneMessages(messages);
+      const keepContextItemIds = [...editKeptIds];
+      const attachArticleIds = editNewAttachments.map((a) => a.id);
+      sendAcceptedRef.current = false;
+      requestKindRef.current = "edit";
+
+      try {
+        await sendMessage(
+          {
+            id: targetId,
+            role: "user",
+            parts: [{ type: "text", text: trimmed }],
+            messageId: targetId,
+          },
+          {
+            body: {
+              action: "edit",
+              messageId: targetId,
+              keepContextItemIds,
+              ...(attachArticleIds.length > 0 ? { attachArticleIds } : {}),
+              ...(selectedModelId ? { modelId: selectedModelId } : {}),
+              ...(selectedEffort ? { effort: selectedEffort } : {}),
+            },
+          }
+        );
+        if (!sendAcceptedRef.current) {
+          // Stay in edit mode with the edited text and kept/new chips.
+          setMessages(snapshot);
+          return;
+        }
+        void loadConversation(false);
+      } catch (err) {
+        if (!sendAcceptedRef.current) setMessages(snapshot);
+        toast.error(err instanceof Error ? err.message : "Failed to edit message");
+      }
+    },
+    [
+      isBusy,
+      editingMessageId,
+      messages,
+      clearError,
+      editKeptIds,
+      editNewAttachments,
+      sendMessage,
+      setMessages,
+      loadConversation,
+      selectedModelId,
+      selectedEffort,
+    ]
+  );
+
+  const executeRegenerate = useCallback(
+    async (targetMessage: AssistantUIMessage) => {
+      if (isBusy) return;
+      clearError();
+      const snapshot = cloneMessages(messages);
+      sendAcceptedRef.current = false;
+      requestKindRef.current = "regenerate";
+
+      try {
+        await regenerate({
+          messageId: targetMessage.id,
+          body: {
+            action: "regenerate",
+            messageId: targetMessage.id,
+            ...(selectedModelId ? { modelId: selectedModelId } : {}),
+            ...(selectedEffort ? { effort: selectedEffort } : {}),
+          },
+        });
+        if (!sendAcceptedRef.current) {
+          setMessages(snapshot);
+          return;
+        }
+        void loadConversation(false);
+      } catch (err) {
+        if (!sendAcceptedRef.current) setMessages(snapshot);
+        toast.error(
+          err instanceof Error ? err.message : "Failed to regenerate reply"
+        );
+      }
+    },
+    [
+      isBusy,
+      clearError,
+      messages,
+      regenerate,
+      setMessages,
+      loadConversation,
+      selectedModelId,
+      selectedEffort,
+    ]
+  );
+
+  const startEdit = useCallback(
+    (targetMessage: AssistantUIMessage) => {
+      if (isBusy) return;
+      const targetIndex = messages.findIndex((m) => m.id === targetMessage.id);
+      if (targetIndex === -1) return;
+      const firstUserId = messages.find((m) => m.role === "user")?.id ?? null;
+      const items = contextItems.filter((item) => {
+        const ownerId = item.messageId ?? firstUserId;
+        return ownerId === targetMessage.id;
+      });
+
+      savedDraftRef.current = { input };
+      setEditingMessageId(targetMessage.id);
+      setEditSourceItems(items);
+      setEditKeptIds(new Set(items.map((i) => i.id)));
+      setEditNewAttachments([]);
+      setInput(getMessageText(targetMessage));
+    },
+    [isBusy, messages, contextItems, input]
+  );
+
+  const runAction = useCallback(
+    (action: PendingConfirmAction) => {
+      if (action.kind === "edit") {
+        void handleEditSubmit(action.text);
+        return;
+      }
+      const target = messages.find((m) => m.id === action.messageId);
+      if (target) void executeRegenerate(target);
+    },
+    [messages, handleEditSubmit, executeRegenerate]
+  );
+
+  // Ask first when later turns would be discarded, at the moment that does it.
+  const requestAction = useCallback(
+    (action: PendingConfirmAction) => {
+      if (isBusy) return;
+      const targetIndex = messages.findIndex((m) => m.id === action.messageId);
+      const hasLaterTurn =
+        targetIndex !== -1 &&
+        messages.slice(targetIndex + 1).some((m) => m.role === "user");
+      if (hasLaterTurn) setConfirmAction(action);
+      else runAction(action);
+    },
+    [isBusy, messages, runAction]
+  );
+
+  const handleConfirmAction = useCallback(() => {
+    setConfirmAction(null);
+    if (confirmAction) runAction(confirmAction);
+  }, [confirmAction, runAction]);
 
   const handleStop = useCallback(async () => {
     if (stopping) return;
@@ -461,10 +903,12 @@ export function ConversationView({
 
   // Escape stops a running generation when focus is inside the assistant panel,
   // without blurring fields, closing the mobile sheet, or closing the article.
+  // An open @ mention menu owns Escape first.
   useEffect(() => {
     if (!isBusy) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
+      if (mentionMenuOpenRef.current) return;
       const panel = document.querySelector("[data-assistant-panel]");
       if (!panel) return;
       const target = event.target instanceof Node ? event.target : null;
@@ -490,47 +934,10 @@ export function ConversationView({
     );
   }
 
+  const isEditing = editingMessageId !== null;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* Context items bar */}
-      {(contextItems.length > 0 || pendingAttachments.length > 0) && (
-        <div className="flex flex-wrap gap-1.5 border-b border-border px-3 py-2">
-          {contextItems.map((item) => (
-            <span
-              key={item.id}
-              className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/50 px-2 py-0.5 text-[11px] text-foreground"
-              title={item.title}
-            >
-              <FileText size={11} className="shrink-0 text-muted-foreground" aria-hidden />
-              <span className="truncate">{item.title}</span>
-              {item.articleId === null && (
-                <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[10px] text-amber-700 dark:text-amber-400">
-                  Original deleted
-                </span>
-              )}
-            </span>
-          ))}
-          {pendingAttachments.map((item) => (
-            <span
-              key={item.id}
-              className="inline-flex max-w-full items-center gap-1 rounded-md border border-primary/40 bg-primary/10 px-2 py-0.5 text-[11px] text-foreground"
-              title={item.title}
-            >
-              <Paperclip size={11} className="shrink-0 text-primary" aria-hidden />
-              <span className="truncate">{item.title}</span>
-              <button
-                type="button"
-                aria-label={`Remove ${item.title}`}
-                onClick={() => removePending(item.id)}
-                className="ml-0.5 rounded hover:bg-primary/20"
-              >
-                <X size={11} aria-hidden />
-              </button>
-            </span>
-          ))}
-        </div>
-      )}
-
       {/* Message list */}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4">
         {messages.length === 0 ? (
@@ -541,7 +948,7 @@ export function ConversationView({
               </p>
               <p className="text-xs text-muted-foreground">
                 {pendingAttachments.length > 0
-                  ? `${pendingAttachments.length} article attached to this conversation.`
+                  ? `${pendingAttachments.length} article${pendingAttachments.length === 1 ? "" : "s"} attached to this conversation.`
                   : "Start a conversation or attach an article below."}
               </p>
             </div>
@@ -564,11 +971,32 @@ export function ConversationView({
               const model = msg.metadata?.modelId
                 ? modelById.get(msg.metadata.modelId) ?? null
                 : null;
+              const items =
+                msg.role === "user"
+                  ? contextItemsByMessage.get(msg.id) ?? []
+                  : undefined;
               return (
                 <MessageBubble
                   key={msg.id}
                   message={msg}
                   reasoningStyle={model?.reasoningStyle ?? null}
+                  contextItems={items}
+                  truncatedItemIds={truncatedItemIds}
+                  disabled={isBusy || isEditing}
+                  onEdit={
+                    msg.role === "user"
+                      ? () => startEdit(msg)
+                      : undefined
+                  }
+                  onRegenerate={
+                    msg.role === "assistant"
+                      ? () =>
+                          requestAction({
+                            kind: "regenerate",
+                            messageId: msg.id,
+                          })
+                      : undefined
+                  }
                 />
               );
             })}
@@ -591,7 +1019,7 @@ export function ConversationView({
 
       {/* Input area */}
       <div className="border-t border-border bg-background p-3">
-        {currentArticle && !isArticleAttached && (
+        {!isEditing && currentArticle && !isArticleAttached && (
           <button
             type="button"
             onClick={() => attachPending(currentArticle)}
@@ -602,214 +1030,87 @@ export function ConversationView({
           </button>
         )}
 
-        {selectedModel && (
-          <div className="mb-2 flex flex-wrap items-center gap-1.5">
-            <select
-              aria-label="Model"
-              value={selectedModel.id}
-              onChange={(e) => handleModelChange(e.target.value)}
-              className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
-            >
-              {(chatModels?.providers ?? [])
-                .filter((p) => p.models.length > 0)
-                .map((p) => (
-                  <optgroup key={p.id} label={p.name}>
-                    {p.models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.displayName || m.modelId}
+        <Composer
+          value={input}
+          onValueChange={setInput}
+          chips={composerChips}
+          onRemoveChip={handleRemoveChip}
+          onRestoreChip={handleRestoreChip}
+          toolbar={
+            selectedModel && (
+              <div className="mb-2 flex flex-wrap items-center gap-1.5">
+                <select
+                  aria-label="Model"
+                  value={selectedModel.id}
+                  onChange={(e) => handleModelChange(e.target.value)}
+                  className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
+                >
+                  {(chatModels?.providers ?? [])
+                    .filter((p) => p.models.length > 0)
+                    .map((p) => (
+                      <optgroup key={p.id} label={p.name}>
+                        {p.models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.displayName || m.modelId}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                </select>
+                {effortOptions.length > 0 && (
+                  <select
+                    aria-label="Reasoning effort"
+                    value={selectedEffort ?? ""}
+                    onChange={(e) =>
+                      setSelectedEffort(e.target.value as EffortLevel)
+                    }
+                    className="h-7 w-auto max-w-full shrink-0 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
+                  >
+                    {effortOptions.map((eff) => (
+                      <option key={eff} value={eff}>
+                        {effortLabel(eff, selectedModel.reasoningStyle)}
                       </option>
                     ))}
-                  </optgroup>
-                ))}
-            </select>
-            {effortOptions.length > 0 && (
-              <select
-                aria-label="Reasoning effort"
-                value={selectedEffort ?? ""}
-                onChange={(e) =>
-                  setSelectedEffort(e.target.value as EffortLevel)
-                }
-                className="h-7 w-auto max-w-full shrink-0 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
-              >
-                {effortOptions.map((eff) => (
-                  <option key={eff} value={eff}>
-                    {effortLabel(eff, selectedModel.reasoningStyle)}
-                  </option>
-                ))}
-              </select>
-            )}
-          </div>
-        )}
-
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void handleSend(input);
+                  </select>
+                )}
+              </div>
+            )
+          }
+          editing={isEditing}
+          onCancelEdit={finishEdit}
+          attachedArticleIds={attachedArticleIds}
+          currentArticle={currentArticle}
+          onAttachArticle={handleAttachArticle}
+          onSubmit={(text) => {
+            if (!editingMessageId) void handleSend(text);
+            else if (text.trim()) {
+              requestAction({ kind: "edit", messageId: editingMessageId, text });
+            }
           }}
-          className="flex items-end gap-2 rounded-xl border border-input bg-muted/40 p-2 focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/30"
-        >
-          <textarea
-            ref={textareaRef}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              // Enter while an IME is composing confirms the candidate.
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void handleSend(input);
-              }
-            }}
-            rows={2}
-            placeholder="Ask a follow-up… (Enter to send, Shift+Enter for newline)"
-            aria-label="Message assistant"
-            readOnly={stopping}
-            className="max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-1 py-0.5 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground"
-          />
-          {isBusy ? (
-            <button
-              type="button"
-              onClick={() => void handleStop()}
-              disabled={stopping}
-              aria-label="Stop generation"
-              className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-destructive text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
-            >
-              {stopping ? (
-                <Loader2 size={14} className="animate-spin" aria-hidden />
-              ) : (
-                <Square size={12} fill="currentColor" aria-hidden />
-              )}
-            </button>
-          ) : (
-            <button
-              type="submit"
-              disabled={!input.trim()}
-              aria-label="Send message"
-              className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand text-brand-foreground transition-colors hover:bg-brand/90 disabled:opacity-40"
-            >
-              <ArrowUp size={15} aria-hidden />
-            </button>
-          )}
-        </form>
-      </div>
-    </div>
-  );
-}
-
-function MessageBubble({
-  message,
-  reasoningStyle,
-}: {
-  message: AssistantUIMessage;
-  reasoningStyle: string | null;
-}) {
-  const meta = message.metadata;
-
-  if (message.role === "user") {
-    const text = message.parts
-      .filter((p): p is { type: "text"; text: string } => p.type === "text")
-      .map((p) => p.text)
-      .join("");
-    return (
-      <div className="flex justify-end">
-        <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-primary px-3.5 py-2 text-[13px] leading-relaxed text-primary-foreground">
-          {text}
-        </div>
-      </div>
-    );
-  }
-
-  const reasoningText = message.parts
-    .filter((p) => p.type === "reasoning")
-    .map((p) => ("text" in p && typeof p.text === "string" ? p.text : ""))
-    .join("");
-  const answerText = message.parts
-    .filter((p): p is { type: "text"; text: string } => p.type === "text")
-    .map((p) => p.text)
-    .join("");
-
-  const hasTokens =
-    meta?.inputTokens != null ||
-    meta?.outputTokens != null ||
-    meta?.reasoningTokens != null;
-  const effortText =
-    meta?.effort && (ALL_EFFORTS as readonly string[]).includes(meta.effort)
-      ? effortLabel(meta.effort as EffortLevel, reasoningStyle)
-      : null;
-
-  return (
-    <div className="space-y-1.5">
-      {meta?.omittedTurns && meta.omittedTurns > 0 ? (
-        <p className="rounded-md bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-700 dark:text-amber-400">
-          Earlier {meta.omittedTurns} {meta.omittedTurns === 1 ? "turn" : "turns"} omitted to fit context.
-        </p>
-      ) : null}
-
-      {reasoningText && (
-        <details className="group rounded-lg border border-border bg-muted/30 text-xs">
-          <summary className="flex cursor-pointer list-none items-center gap-1.5 px-2.5 py-1.5 font-medium text-muted-foreground hover:text-foreground">
-            <ChevronRight
-              size={12}
-              className="transition-transform group-open:rotate-90"
-              aria-hidden
-            />
-            Thought process
-          </summary>
-          <div className="whitespace-pre-wrap border-t border-border px-2.5 py-2 text-[12px] leading-relaxed text-muted-foreground">
-            {reasoningText}
-          </div>
-        </details>
-      )}
-
-      {answerText && (
-        <div
-          className="text-[13.5px] leading-relaxed text-foreground/90
-            [&_h1]:mb-1.5 [&_h1]:mt-3 [&_h1]:text-sm [&_h1]:font-bold [&_h1]:text-foreground
-            [&_h2]:mb-1.5 [&_h2]:mt-3 [&_h2]:text-sm [&_h2]:font-bold [&_h2]:text-foreground
-            [&_h3]:mb-1 [&_h3]:mt-2 [&_h3]:text-[13px] [&_h3]:font-semibold [&_h3]:text-foreground
-            [&_p]:mb-2 [&_ul]:mb-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:mb-2 [&_ol]:list-decimal [&_ol]:pl-5
-            [&_li]:mb-0.5 [&_strong]:font-semibold [&_strong]:text-foreground
-            [&_a]:text-primary [&_a]:underline [&_hr]:my-3 [&_hr]:border-border
-            [&_pre]:mb-2 [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:bg-muted [&_pre]:p-2.5 [&_pre]:text-xs
-            [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:text-xs
-            [&_blockquote]:border-l-2 [&_blockquote]:border-primary/40 [&_blockquote]:pl-3 [&_blockquote]:italic"
-          dangerouslySetInnerHTML={{ __html: renderMarkdown(answerText) }}
+          onStop={handleStop}
+          isBusy={isBusy}
+          stopping={stopping}
+          onMentionMenuOpenChange={handleMentionMenuOpenChange}
         />
-      )}
+      </div>
 
-      {meta?.status === "stopped" && (
-        <span className="inline-flex items-center rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-          Stopped
-        </span>
-      )}
-
-      {meta?.status === "error" && (
-        <div className="flex items-start gap-1.5 rounded-md bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
-          <AlertTriangle size={12} className="mt-0.5 shrink-0" aria-hidden />
-          <span>{meta.error || "Generation failed"}</span>
-        </div>
-      )}
-
-      {meta?.status === "streaming" && !answerText && !reasoningText && (
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Loader2 size={12} className="animate-spin text-primary" aria-hidden />
-          Generating…
-        </div>
-      )}
-
-      {(meta?.modelLabel || effortText || hasTokens) && (
-        <p className="text-[10.5px] text-muted-foreground">
-          {meta?.modelLabel}
-          {effortText && (
-            <span className={cn(meta?.modelLabel && "ml-1.5")}>{effortText}</span>
-          )}
-          {hasTokens && (
-            <span className={cn((meta?.modelLabel || effortText) && "ml-1.5")}>
-              {meta?.inputTokens ?? "—"} in · {meta?.outputTokens ?? "—"} out
-              {meta?.reasoningTokens ? ` · ${meta.reasoningTokens} reasoning` : ""}
-            </span>
-          )}
-        </p>
-      )}
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={
+          confirmAction?.kind === "edit"
+            ? "Save this edit?"
+            : "Regenerate this reply?"
+        }
+        description={
+          confirmAction?.kind === "edit"
+            ? "Saving this edit will permanently remove all later messages and their attached articles from this conversation."
+            : "Regenerating this reply will permanently remove all later messages and their attached articles from this conversation."
+        }
+        confirmLabel={confirmAction?.kind === "edit" ? "Save and resend" : "Regenerate"}
+        variant="danger"
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={handleConfirmAction}
+      />
     </div>
   );
 }

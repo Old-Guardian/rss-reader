@@ -17,11 +17,14 @@ import {
   registerActiveGeneration,
   unregisterActiveGeneration,
 } from "@/lib/ai/conversation/active";
-import { snapshotArticlesForConversation } from "@/lib/ai/conversation/snapshot";
+import { prepareArticleSnapshots } from "@/lib/ai/conversation/snapshot";
 import {
   buildConversationInstructions,
   buildConversationMessages,
+  extractTextFromParts,
   reserveOutputTokens,
+  type ContextItemInput,
+  type HistoryMessageInput,
 } from "@/lib/ai/conversation/prompt";
 import {
   generateConversationTitle,
@@ -29,26 +32,71 @@ import {
 } from "@/lib/ai/conversation/title";
 
 const MAX_USER_CHARS = 20_000;
+const MAX_ARTICLES_PER_MESSAGE = 10;
 const STALE_STREAMING_MS = 10 * 60 * 1000;
 
-const chatRequestSchema = z.object({
+const userMessagePartSchema = z.object({
+  type: z.literal("text"),
+  text: z.string(),
+});
+
+const userMessageSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  role: z.literal("user"),
+  parts: z.array(userMessagePartSchema).min(1),
+});
+
+const requestBaseSchema = z.object({
   conversationId: z.string().trim().min(1).max(128),
-  message: z.object({
-    id: z.string().trim().min(1).max(128),
-    role: z.literal("user"),
-    parts: z
-      .array(
-        z.object({
-          type: z.literal("text"),
-          text: z.string(),
-        })
-      )
-      .min(1),
-  }),
-  attachArticleIds: z.array(z.string().trim().min(1)).max(5).optional(),
   modelId: z.string().trim().min(1).max(128).optional(),
   effort: z.enum(["off", "low", "medium", "high"]).optional(),
 });
+
+const sendRequestSchema = requestBaseSchema.extend({
+  action: z.literal("send"),
+  message: userMessageSchema,
+  attachArticleIds: z
+    .array(z.string().trim().min(1))
+    .max(MAX_ARTICLES_PER_MESSAGE)
+    .optional(),
+});
+
+const editRequestSchema = requestBaseSchema.extend({
+  action: z.literal("edit"),
+  messageId: z.string().trim().min(1).max(128),
+  message: userMessageSchema,
+  // Not capped here: a message from before items had an owner can hold more
+  // than the limit, which only applies when adding articles.
+  keepContextItemIds: z.array(z.string().trim().min(1)).max(1000),
+  attachArticleIds: z
+    .array(z.string().trim().min(1))
+    .max(MAX_ARTICLES_PER_MESSAGE)
+    .optional(),
+});
+
+const regenerateRequestSchema = requestBaseSchema.extend({
+  action: z.literal("regenerate"),
+  messageId: z.string().trim().min(1).max(128),
+});
+
+const parsedChatRequestSchema = z.discriminatedUnion("action", [
+  sendRequestSchema,
+  editRequestSchema,
+  regenerateRequestSchema,
+]);
+
+// Plain sends from older clients omit `action`; default it so today's body stays valid.
+const chatRequestSchema = z.preprocess((raw) => {
+  if (
+    raw &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    !("action" in raw)
+  ) {
+    return { ...(raw as Record<string, unknown>), action: "send" };
+  }
+  return raw;
+}, parsedChatRequestSchema);
 
 type StoredPart =
   | { type: "text"; text: string }
@@ -201,34 +249,40 @@ export async function POST(req: NextRequest): Promise<Response> {
     );
   }
 
-  let body: z.infer<typeof chatRequestSchema>;
+  let body: z.infer<typeof parsedChatRequestSchema>;
   try {
     const raw = await req.json();
-    body = chatRequestSchema.parse(raw);
+    body = chatRequestSchema.parse(raw) as z.infer<typeof parsedChatRequestSchema>;
   } catch (err) {
     const message =
       err instanceof z.ZodError ? err.issues[0].message : "Invalid request body";
     return NextResponse.json({ error: message }, { status: 400 });
   }
 
-  const userText = body.message.parts.map((p) => p.text).join("").trim();
-  if (!userText) {
-    return NextResponse.json({ error: "Message cannot be empty" }, { status: 400 });
-  }
-  if (userText.length > MAX_USER_CHARS) {
-    return NextResponse.json(
-      { error: `Message exceeds ${MAX_USER_CHARS} character limit` },
-      { status: 400 }
-    );
+  let userText: string | null = null;
+  if (body.action === "send" || body.action === "edit") {
+    userText = body.message.parts.map((p) => p.text).join("").trim();
+    if (!userText) {
+      return NextResponse.json({ error: "Message cannot be empty" }, { status: 400 });
+    }
+    if (userText.length > MAX_USER_CHARS) {
+      return NextResponse.json(
+        { error: `Message exceeds ${MAX_USER_CHARS} character limit` },
+        { status: 400 }
+      );
+    }
   }
 
   // Verify ownership (do not create yet; resolve the model before any writes)
   const existingConv = await prisma.conversation.findUnique({
     where: { id: body.conversationId },
-    select: { id: true, userId: true },
+    select: { id: true, userId: true, title: true },
   });
   if (existingConv && existingConv.userId !== userId) {
     return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+  }
+  if (body.action !== "send" && !existingConv) {
+    return NextResponse.json({ error: "Message not found" }, { status: 404 });
   }
 
   // Enforce one active generation per conversation (I5)
@@ -243,6 +297,89 @@ export async function POST(req: NextRequest): Promise<Response> {
   let generationStarted = false;
 
   try {
+    // Read current history/items first so invalid edit/regenerate targets fail
+    // with a 4xx before model resolution and before any writes.
+    const [existingMessages, existingContextItems] = await Promise.all([
+      prisma.conversationMessage.findMany({
+        where: { conversationId: body.conversationId },
+        orderBy: { seq: "asc" },
+        select: {
+          id: true,
+          seq: true,
+          role: true,
+          parts: true,
+          status: true,
+          createdAt: true,
+        },
+      }),
+      prisma.conversationContextItem.findMany({
+        where: { conversationId: body.conversationId },
+        orderBy: { createdAt: "asc" },
+        select: {
+          id: true,
+          messageId: true,
+          articleId: true,
+          kind: true,
+          title: true,
+          url: true,
+          sourceName: true,
+          content: true,
+          createdAt: true,
+        },
+      }),
+    ]);
+
+    type LoadedMessage = (typeof existingMessages)[number];
+    type LoadedContextItem = (typeof existingContextItems)[number];
+
+    const firstExistingUserId =
+      existingMessages.find((m) => m.role === "user")?.id ?? null;
+
+    let targetMessage: LoadedMessage | null = null;
+    let precedingUserMessage: LoadedMessage | null = null;
+
+    if (body.action === "edit") {
+      if (body.message.id !== body.messageId) {
+        return NextResponse.json(
+          { error: "Message id does not match the edited message" },
+          { status: 400 }
+        );
+      }
+      targetMessage = existingMessages.find((m) => m.id === body.messageId) ?? null;
+      if (!targetMessage) {
+        return NextResponse.json({ error: "Message not found" }, { status: 404 });
+      }
+      if (targetMessage.role !== "user") {
+        return NextResponse.json(
+          { error: "Only user messages can be edited" },
+          { status: 400 }
+        );
+      }
+    } else if (body.action === "regenerate") {
+      targetMessage = existingMessages.find((m) => m.id === body.messageId) ?? null;
+      if (!targetMessage) {
+        return NextResponse.json({ error: "Message not found" }, { status: 404 });
+      }
+      if (targetMessage.role !== "assistant") {
+        return NextResponse.json(
+          { error: "Only assistant messages can be regenerated" },
+          { status: 400 }
+        );
+      }
+      precedingUserMessage =
+        [...existingMessages]
+          .reverse()
+          .find((m) => m.role === "user" && m.seq < targetMessage!.seq) ?? null;
+      if (!precedingUserMessage) {
+        return NextResponse.json(
+          { error: "No preceding user message to regenerate" },
+          { status: 400 }
+        );
+      }
+    } else if (existingMessages.some((m) => m.id === body.message.id)) {
+      return NextResponse.json({ error: "Message already exists" }, { status: 409 });
+    }
+
     // Resolve the selected model (or the "chat" task default) before writes (I14)
     let resolved;
     try {
@@ -265,89 +402,257 @@ export async function POST(req: NextRequest): Promise<Response> {
       );
     }
 
-    if (!existingConv) {
-      await prisma.conversation.create({
-        data: { id: body.conversationId, userId },
-      });
-    }
+    const attachArticleIds =
+      body.action === "send" || body.action === "edit"
+        ? body.attachArticleIds ?? []
+        : [];
 
-    // Snapshot any requested articles (scoped to userId, duplicates skipped)
-    if (body.attachArticleIds && body.attachArticleIds.length > 0) {
-      await snapshotArticlesForConversation(
-        body.conversationId,
-        userId,
-        body.attachArticleIds
-      );
-    }
-
-    const assistantMessageId = generateId();
-
-    // Expire any stale "streaming" placeholders older than 10 minutes (I6)
-    await prisma.conversationMessage.updateMany({
-      where: {
-        conversationId: body.conversationId,
-        status: "streaming",
-        createdAt: { lt: new Date(Date.now() - STALE_STREAMING_MS) },
-      },
-      data: { status: "error", error: "Generation timed out" },
-    });
-
-    const [aiSettings, contextItems, existingMessages] = await Promise.all([
+    const [preparedSnapshots, aiSettings] = await Promise.all([
+      attachArticleIds.length > 0
+        ? prepareArticleSnapshots(userId, attachArticleIds)
+        : Promise.resolve([]),
       prisma.aISettings.findUnique({
         where: { userId },
         select: { language: true },
       }),
-      prisma.conversationContextItem.findMany({
-        where: { conversationId: body.conversationId },
-        orderBy: { createdAt: "asc" },
-        select: { id: true, title: true, url: true, sourceName: true, content: true },
-      }),
-      prisma.conversationMessage.findMany({
-        where: { conversationId: body.conversationId },
-        orderBy: { seq: "asc" },
-        select: { seq: true, role: true, parts: true },
-      }),
     ]);
+
+    const ownerIdOf = (item: LoadedContextItem): string | null =>
+      item.messageId ?? firstExistingUserId;
+
+    let remainingExistingItems: LoadedContextItem[];
+    let deleteContextItemIds: string[] = [];
+    let keptTargetItems: LoadedContextItem[] = [];
+    let keptContextItemIds = new Set<string>();
+    let historyForPrompt: HistoryMessageInput[];
+    let snapshotOwnerMessageId: string | null = null;
+    let structuralFirstTurn: boolean;
+    let titleUserText: string;
+    let newUserSeq: number | null = null;
+    let assistantSeq: number;
+
+    if (body.action === "send") {
+      remainingExistingItems = existingContextItems;
+      const lastSeq = existingMessages.at(-1)?.seq ?? 0;
+      newUserSeq = lastSeq + 1;
+      assistantSeq = lastSeq + 2;
+      historyForPrompt = [
+        ...existingMessages.map((m) => ({
+          role: m.role as "user" | "assistant",
+          parts: m.parts,
+        })),
+        { role: "user" as const, parts: body.message.parts },
+      ];
+      snapshotOwnerMessageId = body.message.id;
+      structuralFirstTurn = existingMessages.length === 0;
+      titleUserText = userText ?? "";
+    } else if (body.action === "edit") {
+      const target = targetMessage!;
+      const earlierMessages = existingMessages.filter((m) => m.seq < target.seq);
+      const isOwnerTarget = (item: LoadedContextItem) =>
+        item.messageId === target.id ||
+        (item.messageId === null && target.id === firstExistingUserId);
+
+      const targetOwnedItems = existingContextItems.filter(isOwnerTarget);
+      keptContextItemIds = new Set(body.keepContextItemIds);
+      const targetOwnedIds = new Set(targetOwnedItems.map((i) => i.id));
+      if ([...keptContextItemIds].some((id) => !targetOwnedIds.has(id))) {
+        return NextResponse.json(
+          { error: "Context items must belong to the edited message" },
+          { status: 400 }
+        );
+      }
+      keptTargetItems = targetOwnedItems.filter((i) => keptContextItemIds.has(i.id));
+      deleteContextItemIds = targetOwnedItems
+        .filter((i) => !keptContextItemIds.has(i.id))
+        .map((i) => i.id);
+
+      remainingExistingItems = existingContextItems.filter((item) => {
+        if (isOwnerTarget(item)) return keptContextItemIds.has(item.id);
+        const ownerId = ownerIdOf(item);
+        if (!ownerId) return false;
+        const owner = existingMessages.find((m) => m.id === ownerId);
+        return Boolean(owner && owner.seq < target.seq);
+      });
+
+      historyForPrompt = [
+        ...earlierMessages.map((m) => ({
+          role: m.role as "user" | "assistant",
+          parts: m.parts,
+        })),
+        { role: "user" as const, parts: body.message.parts },
+      ];
+      snapshotOwnerMessageId = target.id;
+      structuralFirstTurn = !earlierMessages.some((m) => m.role === "assistant");
+      titleUserText = userText ?? "";
+      assistantSeq = target.seq + 1;
+    } else {
+      const target = targetMessage!;
+      const earlierMessages = existingMessages.filter((m) => m.seq < target.seq);
+      remainingExistingItems = existingContextItems.filter((item) => {
+        const ownerId = ownerIdOf(item);
+        if (!ownerId) return false;
+        const owner = existingMessages.find((m) => m.id === ownerId);
+        return Boolean(owner && owner.seq < target.seq);
+      });
+      historyForPrompt = earlierMessages.map((m) => ({
+        role: m.role as "user" | "assistant",
+        parts: m.parts,
+      }));
+      snapshotOwnerMessageId = null;
+      structuralFirstTurn = !earlierMessages.some((m) => m.role === "assistant");
+      titleUserText = extractTextFromParts(precedingUserMessage!.parts).trim();
+      const lastRemainingSeq = earlierMessages.at(-1)?.seq ?? 0;
+      assistantSeq = lastRemainingSeq + 1;
+    }
+
+    const remainingArticleIds = new Set(
+      remainingExistingItems
+        .map((i) => i.articleId)
+        .filter((id): id is string => Boolean(id))
+    );
+    const newSnapshots = preparedSnapshots
+      .filter((s) => !remainingArticleIds.has(s.articleId))
+      .map((s) => ({ id: generateId(), ...s }));
+
+    if (body.action === "edit") {
+      if (
+        newSnapshots.length > 0 &&
+        keptTargetItems.length + newSnapshots.length > MAX_ARTICLES_PER_MESSAGE
+      ) {
+        return NextResponse.json(
+          {
+            error: `A message can attach at most ${MAX_ARTICLES_PER_MESSAGE} articles`,
+          },
+          { status: 400 }
+        );
+      }
+    }
+
+    const contextItemsForPrompt: ContextItemInput[] = [
+      ...remainingExistingItems.map((i) => ({
+        id: i.id,
+        title: i.title,
+        url: i.url,
+        sourceName: i.sourceName,
+        content: i.content,
+      })),
+      ...newSnapshots.map((i) => ({
+        id: i.id,
+        title: i.title,
+        url: i.url,
+        sourceName: i.sourceName,
+        content: i.content,
+      })),
+    ];
 
     const language = aiSettings?.language || "en";
     const instructions = buildConversationInstructions(language);
-    const isFirstTurn = existingMessages.length === 0;
+    const { messages, omittedTurns, truncatedItemIds } =
+      buildConversationMessages({
+        contextItems: contextItemsForPrompt,
+        history: historyForPrompt,
+        contextLength: resolved.record.contextLength,
+        maxOutput: resolved.record.maxOutput,
+        instructions,
+      });
 
-    const historyForPrompt = [
-      ...existingMessages.map((m) => ({
-        role: m.role as "user" | "assistant",
-        parts: m.parts,
-      })),
-      { role: "user" as const, parts: body.message.parts },
-    ];
+    // Skip title generation when an existing title (including a rename) is present.
+    const isFirstTurn = structuralFirstTurn && !existingConv?.title;
 
-    const { messages, omittedTurns } = buildConversationMessages({
-      contextItems,
-      history: historyForPrompt,
-      contextLength: resolved.record.contextLength,
-      maxOutput: resolved.record.maxOutput,
-      instructions,
-    });
+    const assistantMessageId = generateId();
 
-    const lastSeq = existingMessages.at(-1)?.seq ?? 0;
+    // All writes happen in one transaction after the model is resolved and the
+    // prompt is built; any earlier failure leaves existing history untouched.
+    await prisma.$transaction(async (tx) => {
+      if (!existingConv) {
+        await tx.conversation.create({
+          data: { id: body.conversationId, userId },
+        });
+      }
 
-    // Insert user message and assistant streaming placeholder atomically
-    await prisma.$transaction([
-      prisma.conversationMessage.create({
-        data: {
-          id: body.message.id,
+      // Expire any stale "streaming" placeholders older than 10 minutes (I6)
+      await tx.conversationMessage.updateMany({
+        where: {
           conversationId: body.conversationId,
-          seq: lastSeq + 1,
-          role: "user",
-          parts: body.message.parts,
-          status: "complete",
+          status: "streaming",
+          createdAt: { lt: new Date(Date.now() - STALE_STREAMING_MS) },
         },
-      }),
-      prisma.conversationMessage.create({
+        data: { status: "error", error: "Generation timed out" },
+      });
+
+      if (body.action === "edit") {
+        await tx.conversationMessage.deleteMany({
+          where: {
+            conversationId: body.conversationId,
+            seq: { gt: targetMessage!.seq },
+          },
+        });
+        if (deleteContextItemIds.length > 0) {
+          await tx.conversationContextItem.deleteMany({
+            where: {
+              conversationId: body.conversationId,
+              id: { in: deleteContextItemIds },
+            },
+          });
+        }
+        await tx.conversationMessage.update({
+          where: { id: targetMessage!.id },
+          data: { parts: body.message.parts, status: "complete", error: null },
+        });
+      } else if (body.action === "regenerate") {
+        await tx.conversationMessage.deleteMany({
+          where: {
+            conversationId: body.conversationId,
+            seq: { gte: targetMessage!.seq },
+          },
+        });
+      } else {
+        await tx.conversationMessage.create({
+          data: {
+            id: body.message.id,
+            conversationId: body.conversationId,
+            seq: newUserSeq!,
+            role: "user",
+            parts: body.message.parts,
+            status: "complete",
+          },
+        });
+      }
+
+      // Any items still unowned are claimed by the conversation's first user message.
+      if (body.action !== "regenerate") {
+        const firstUserMessageId =
+          body.action === "send"
+            ? firstExistingUserId ?? body.message.id
+            : firstExistingUserId ?? targetMessage!.id;
+        await tx.conversationContextItem.updateMany({
+          where: { conversationId: body.conversationId, messageId: null },
+          data: { messageId: firstUserMessageId },
+        });
+      }
+
+      if (newSnapshots.length > 0) {
+        await tx.conversationContextItem.createMany({
+          data: newSnapshots.map((s) => ({
+            id: s.id,
+            conversationId: body.conversationId,
+            messageId: snapshotOwnerMessageId,
+            kind: "article",
+            articleId: s.articleId,
+            title: s.title,
+            url: s.url,
+            sourceName: s.sourceName,
+            content: s.content,
+          })),
+        });
+      }
+
+      await tx.conversationMessage.create({
         data: {
           id: assistantMessageId,
           conversationId: body.conversationId,
-          seq: lastSeq + 2,
+          seq: assistantSeq,
           role: "assistant",
           parts: [],
           status: "streaming",
@@ -355,13 +660,15 @@ export async function POST(req: NextRequest): Promise<Response> {
           modelLabel: resolved.label,
           effort: resolved.effort,
           omittedTurns,
+          truncatedItemIds,
         },
-      }),
-      prisma.conversation.update({
+      });
+
+      await tx.conversation.update({
         where: { id: body.conversationId },
         data: { lastMessageAt: new Date() },
-      }),
-    ]);
+      });
+    });
 
     const maxOutputTokens = outputTokenLimit(
       resolved.effectiveKind,
@@ -388,7 +695,7 @@ export async function POST(req: NextRequest): Promise<Response> {
       conversationId: body.conversationId,
       userId,
       assistantMessageId,
-      userText,
+      userText: titleUserText,
       isFirstTurn,
       controller,
     }).catch((err) => {
@@ -407,6 +714,7 @@ export async function POST(req: NextRequest): Promise<Response> {
             modelLabel: resolved.label,
             effort: resolved.effort,
             omittedTurns,
+            truncatedItemIds,
           };
         }
         if (part.type === "finish") {
@@ -415,6 +723,7 @@ export async function POST(req: NextRequest): Promise<Response> {
             modelLabel: resolved.label,
             effort: resolved.effort,
             omittedTurns,
+            truncatedItemIds,
             inputTokens: part.totalUsage?.inputTokens ?? null,
             outputTokens: part.totalUsage?.outputTokens ?? null,
             reasoningTokens:

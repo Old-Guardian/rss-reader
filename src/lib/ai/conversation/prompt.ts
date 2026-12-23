@@ -117,7 +117,7 @@ export function buildConversationMessages(opts: {
   contextLength: number | null;
   maxOutput: number | null;
   instructions: string;
-}): { messages: ModelMessage[]; omittedTurns: number } {
+}): { messages: ModelMessage[]; omittedTurns: number; truncatedItemIds: string[] } {
   const effectiveContext =
     opts.contextLength && opts.contextLength > 0
       ? opts.contextLength
@@ -127,6 +127,7 @@ export function buildConversationMessages(opts: {
   const inputBudget = Math.max(2000, effectiveContext - reservedOut - instructionTokens);
 
   const messages: ModelMessage[] = [];
+  const truncatedItemIds: string[] = [];
   let contextTokens = 0;
 
   if (opts.contextItems.length > 0) {
@@ -153,7 +154,12 @@ export function buildConversationMessages(opts: {
           Math.floor((estimateTokens(item.content) / totalRawTokens) * contextBudget)
         );
         const res = truncateToTokens(item.content, share);
-        body = res.truncated ? `${res.text}\n[truncated]` : res.text;
+        if (res.truncated) {
+          truncatedItemIds.push(item.id);
+          body = `${res.text}\n[truncated]`;
+        } else {
+          body = res.text;
+        }
       }
 
       return `<context_item ${attrs}>\n${body}\n</context_item>`;
@@ -173,7 +179,7 @@ export function buildConversationMessages(opts: {
     .filter((m) => m.text.length > 0);
 
   if (textHistory.length === 0) {
-    return { messages, omittedTurns: 0 };
+    return { messages, omittedTurns: 0, truncatedItemIds };
   }
 
   const remainingBudget = Math.max(500, inputBudget - contextTokens);
@@ -211,5 +217,5 @@ export function buildConversationMessages(opts: {
     }
   }
 
-  return { messages, omittedTurns };
+  return { messages, omittedTurns, truncatedItemIds };
 }

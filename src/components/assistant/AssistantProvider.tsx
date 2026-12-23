@@ -10,8 +10,10 @@ import {
   type ReactNode,
 } from "react";
 import { useKeyboardShortcuts } from "@/lib/hooks/useKeyboardShortcuts";
+import { toast } from "sonner";
 import {
   DEFAULT_SIDEBAR_WIDTH,
+  MAX_ATTACHED_ARTICLES,
   MAX_SIDEBAR_WIDTH,
   MIN_SIDEBAR_WIDTH,
   type CurrentArticleInfo,
@@ -80,7 +82,8 @@ export interface AssistantContextValue {
   conversationKey: number;
   isNewConversation: boolean;
   pendingAttachments: CurrentArticleInfo[];
-  attachPending: (article: CurrentArticleInfo) => void;
+  /** `pin` (an @ mention) keeps the article attached when the user moves on. */
+  attachPending: (article: CurrentArticleInfo, pin?: boolean) => void;
   removePending: (articleId: string) => void;
   clearPending: () => void;
   startNewConversation: () => void;
@@ -107,12 +110,18 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const [removedAutoIds, setRemovedAutoIds] = useState<Set<string>>(() => new Set());
 
   // A new, unsent conversation automatically follows the current article unless
-  // the user removed that article's chip. Later turns only attach manually.
+  // the user removed that article's chip; @-mentioned articles stay attached
+  // both there and in existing conversations.
   const pendingAttachments = useMemo(() => {
     if (!isNewConversation) return manualAttachments;
-    return currentArticle && !removedAutoIds.has(currentArticle.id)
-      ? [currentArticle]
-      : [];
+    if (!currentArticle || removedAutoIds.has(currentArticle.id)) {
+      return manualAttachments;
+    }
+    const others = manualAttachments.filter((a) => a.id !== currentArticle.id);
+    // Mentions the user picked win over the followed article at the limit.
+    return others.length >= MAX_ATTACHED_ARTICLES
+      ? manualAttachments
+      : [currentArticle, ...others];
   }, [isNewConversation, currentArticle, removedAutoIds, manualAttachments]);
 
   const restoreAuto = useCallback((articleId: string) => {
@@ -148,8 +157,15 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   }, [setOpen]);
 
   const attachPending = useCallback(
-    (article: CurrentArticleInfo) => {
-      if (isNewConversation) {
+    (article: CurrentArticleInfo, pin = false) => {
+      const others = pendingAttachments.filter((a) => a.id !== article.id);
+      if (others.length >= MAX_ATTACHED_ARTICLES) {
+        toast.error(
+          `A message can attach at most ${MAX_ATTACHED_ARTICLES} articles.`
+        );
+        return;
+      }
+      if (isNewConversation && !pin) {
         restoreAuto(article.id);
         return;
       }
@@ -157,16 +173,15 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
         prev.some((a) => a.id === article.id) ? prev : [...prev, article]
       );
     },
-    [isNewConversation, restoreAuto]
+    [isNewConversation, pendingAttachments, restoreAuto]
   );
 
   const removePending = useCallback(
     (articleId: string) => {
+      setManualAttachments((prev) => prev.filter((a) => a.id !== articleId));
       if (isNewConversation) {
         setRemovedAutoIds((prev) => new Set(prev).add(articleId));
-        return;
       }
-      setManualAttachments((prev) => prev.filter((a) => a.id !== articleId));
     },
     [isNewConversation]
   );
