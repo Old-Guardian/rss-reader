@@ -147,13 +147,14 @@ export function AiTasksSection({
         const instructionsId = `task-instructions-${task}`;
 
         return (
-          <SettingRow
-            key={task}
-            label={label}
-            description={description}
-            htmlFor={`task-model-${task}`}
-          >
-            <div className="space-y-2">
+          // Full width below the row: the control column gets very narrow while
+          // the assistant sidebar is open.
+          <div key={task}>
+            <SettingRow
+              label={label}
+              description={description}
+              htmlFor={`task-model-${task}`}
+            >
               <div className="flex flex-col gap-2 sm:flex-row">
                 <Select
                   id={`task-model-${task}`}
@@ -203,56 +204,55 @@ export function AiTasksSection({
                   </Select>
                 )}
               </div>
-
-              {task !== "chat" && (
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    aria-expanded={isExpanded}
-                    aria-controls={instructionsId}
-                    onClick={() => toggleExpanded(task)}
-                    className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-                  >
-                    {isExpanded ? (
-                      <ChevronDown size={13} aria-hidden />
-                    ) : (
-                      <ChevronRight size={13} aria-hidden />
-                    )}
-                    Additional instructions
-                    {row.instructions.trim().length > 0 && (
-                      <span className="ml-1 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                        Set
-                      </span>
-                    )}
-                  </button>
-                  {isExpanded && (
-                    <div
-                      id={instructionsId}
-                      className="space-y-1.5 rounded-lg border border-border bg-muted/20 p-2.5"
-                    >
-                      <p className="text-[12px] text-muted-foreground">
-                        {TASK_INSTRUCTIONS_HELP[task]}
-                      </p>
-                      <textarea
-                        aria-label={`${label} additional instructions`}
-                        value={row.instructions}
-                        maxLength={TASK_INSTRUCTIONS_MAX}
-                        rows={3}
-                        onChange={(e) =>
-                          updateTask(task, { instructions: e.target.value })
-                        }
-                        placeholder="Added to the built-in prompt for this task…"
-                        className="min-h-20 w-full resize-y rounded-lg border border-input bg-transparent px-2.5 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
-                      />
-                      <p className="text-right text-[11px] tabular-nums text-muted-foreground">
-                        {row.instructions.length} / {TASK_INSTRUCTIONS_MAX}
-                      </p>
-                    </div>
+            </SettingRow>
+            {task !== "chat" && (
+              <div className="-mt-2 space-y-2 pb-4">
+                <button
+                  type="button"
+                  aria-expanded={isExpanded}
+                  aria-controls={instructionsId}
+                  onClick={() => toggleExpanded(task)}
+                  className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                >
+                  {isExpanded ? (
+                    <ChevronDown size={13} aria-hidden />
+                  ) : (
+                    <ChevronRight size={13} aria-hidden />
                   )}
-                </div>
-              )}
-            </div>
-          </SettingRow>
+                  Additional instructions
+                  {row.instructions.trim().length > 0 && (
+                    <span className="ml-1 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                      Set
+                    </span>
+                  )}
+                </button>
+                {isExpanded && (
+                  <div
+                    id={instructionsId}
+                    className="space-y-1.5 rounded-lg border border-border bg-muted/20 p-2.5"
+                  >
+                    <p className="text-[12px] text-muted-foreground">
+                      {TASK_INSTRUCTIONS_HELP[task]}
+                    </p>
+                    <textarea
+                      aria-label={`${label} additional instructions`}
+                      value={row.instructions}
+                      maxLength={TASK_INSTRUCTIONS_MAX}
+                      rows={3}
+                      onChange={(e) =>
+                        updateTask(task, { instructions: e.target.value })
+                      }
+                      placeholder="Added to the built-in prompt for this task…"
+                      className="min-h-20 w-full resize-y rounded-lg border border-input bg-transparent px-2.5 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
+                    />
+                    <p className="text-right text-[11px] tabular-nums text-muted-foreground">
+                      {row.instructions.length} / {TASK_INSTRUCTIONS_MAX}
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         );
       })}
     </SettingsCard>

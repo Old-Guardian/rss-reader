@@ -754,8 +754,8 @@ export function Composer({
             rows={2}
             placeholder={
               editing
-                ? "Update your message… use @ for articles or / for commands"
-                : "Ask a follow-up… use @ for articles or / for commands"
+                ? "Edit message… @ articles, / commands"
+                : "Ask anything… @ articles, / commands"
             }
             aria-label={editing ? "Edit message" : "Message assistant"}
             role="combobox"
