@@ -82,12 +82,15 @@ export function sanitizeUntrustedText(text: string): string {
   return neutralizeTag(
     neutralizeTag(
       neutralizeTag(
-        neutralizeTag(text, "tool_result"),
-        "article_content"
+        neutralizeTag(
+          neutralizeTag(text, "tool_result"),
+          "article_content"
+        ),
+        "context_item"
       ),
-      "context_item"
+      "conversation_summary"
     ),
-    "conversation_summary"
+    "fetched_content"
   );
 }
 

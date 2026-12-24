@@ -1,9 +1,14 @@
 import type { ToolSet } from "ai";
 import { READ_TOOL_DEFINITIONS } from "./read-tools";
+import { FETCH_URL_TOOL_DEFINITION } from "./fetch-url";
+import { ACTION_TOOL_DEFINITIONS } from "./action-tools";
+import { wrapToolForGate } from "./gate";
 import type { ToolContext, ToolDefinition, ToolKind } from "./types";
 
 export const TOOL_REGISTRY: readonly ToolDefinition[] = [
   ...READ_TOOL_DEFINITIONS,
+  FETCH_URL_TOOL_DEFINITION,
+  ...ACTION_TOOL_DEFINITIONS,
 ];
 
 const BY_NAME = new Map<string, ToolDefinition>(
@@ -12,6 +17,10 @@ const BY_NAME = new Map<string, ToolDefinition>(
 
 export function isKnownTool(name: string): boolean {
   return BY_NAME.has(name);
+}
+
+export function getToolDefinition(name: string): ToolDefinition | null {
+  return BY_NAME.get(name) ?? null;
 }
 
 export function getToolDefinitions(filter?: {
@@ -42,7 +51,7 @@ export function buildToolSet(
   const defs = getToolDefinitions(filter);
   const tools: ToolSet = {};
   for (const def of defs) {
-    tools[def.name] = def.create(ctx);
+    tools[def.name] = wrapToolForGate(ctx, def, def.create(ctx));
   }
   return tools;
 }

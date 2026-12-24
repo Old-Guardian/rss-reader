@@ -13,8 +13,7 @@ import {
   selectEffectiveCompaction,
   summarizeToolOutputForClient,
 } from "@/lib/ai/conversation/budget";
-
-const STALE_STREAMING_MS = 10 * 60 * 1000;
+import { recoverConversation } from "@/lib/ai/conversation/recovery";
 
 const renameSchema = z.object({
   title: z.string().trim().min(1, "Title is required").max(120),
@@ -32,6 +31,18 @@ export async function GET(
   const { id } = await context.params;
 
   try {
+    const owned = await prisma.conversation.findFirst({
+      where: { id, userId: session.user.id },
+      select: { id: true },
+    });
+    if (!owned) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+
+    // Recover interrupted approvals/generations and expire stale streaming
+    // segments (never an active in-process generation).
+    await recoverConversation(owned.id);
+
     const conv = await prisma.conversation.findFirst({
       where: { id, userId: session.user.id },
       select: {
@@ -74,6 +85,21 @@ export async function GET(
             toolStepLimitReached: true,
             budgetLimitReached: true,
             createdAt: true,
+            toolApprovals: {
+              orderBy: { order: "asc" },
+              select: {
+                id: true,
+                messageId: true,
+                toolCallId: true,
+                toolName: true,
+                preview: true,
+                order: true,
+                status: true,
+                error: true,
+                createdAt: true,
+                answeredAt: true,
+              },
+            },
           },
         },
         compactions: {
@@ -129,25 +155,6 @@ export async function GET(
       }
     }
 
-    // Expire any stale "streaming" messages older than 10 minutes (I6)
-    const staleCutoff = Date.now() - STALE_STREAMING_MS;
-    const staleIds = conv.messages
-      .filter((m) => m.status === "streaming" && m.createdAt.getTime() < staleCutoff)
-      .map((m) => m.id);
-
-    if (staleIds.length > 0) {
-      await prisma.conversationMessage.updateMany({
-        where: { id: { in: staleIds } },
-        data: { status: "error", error: "Generation timed out" },
-      });
-      for (const m of conv.messages) {
-        if (staleIds.includes(m.id)) {
-          m.status = "error";
-          m.error = "Generation timed out";
-        }
-      }
-    }
-
     const effective = selectEffectiveCompaction(
       conv.compactions.map((c) => ({
         id: c.id,
@@ -167,8 +174,27 @@ export async function GET(
     const activity = getActiveConversationActivity(conv.id);
 
     const projectedMessages = conv.messages.map((m) => {
-      if (!Array.isArray(m.parts)) return m;
-      const parts = m.parts.map((part) => {
+      const { toolApprovals, ...restMsg } = m;
+      const approvals = toolApprovals.map((a) => ({
+        id: a.id,
+        messageId: a.messageId,
+        toolCallId: a.toolCallId,
+        toolName: a.toolName,
+        preview: a.preview,
+        order: a.order,
+        status: a.status,
+        error: a.error,
+        createdAt: a.createdAt,
+        answeredAt: a.answeredAt,
+        auto: a.answeredAt === null && a.status !== "pending",
+      }));
+      const hasExecutedActions = toolApprovals.some(
+        (a) => a.status === "done" || a.status === "unknown"
+      );
+      if (!Array.isArray(restMsg.parts)) {
+        return { ...restMsg, approvals, hasExecutedActions };
+      }
+      const parts = restMsg.parts.map((part) => {
         if (isStoredToolResultPart(part) && !part.isError) {
           return {
             ...(part as Record<string, unknown>),
@@ -183,7 +209,13 @@ export async function GET(
         }
         return part;
       });
-      return { ...m, parts, estimatedTokens: estimateMessageTokens(m.parts) };
+      return {
+        ...restMsg,
+        parts,
+        approvals,
+        hasExecutedActions,
+        estimatedTokens: estimateMessageTokens(restMsg.parts),
+      };
     });
 
     return NextResponse.json({

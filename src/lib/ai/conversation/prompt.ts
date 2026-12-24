@@ -161,6 +161,162 @@ function convertAssistantHistoryMessage(
   return emitted;
 }
 
+function toolResultOutput(
+  result: StoredToolResultPart
+): ToolResultPart["output"] {
+  if (result.isError) {
+    return {
+      type: "error-text",
+      value: result.errorText || "Tool execution failed.",
+    };
+  }
+  if (typeof result.output === "string") {
+    return { type: "text", value: result.output };
+  }
+  return {
+    type: "json",
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    value: (result.output === undefined ? null : result.output) as any,
+  };
+}
+
+/**
+ * Rebuild a reply that is being continued after tool approval step by step
+ * from its stored parts, preserving reasoning text, per-part provider metadata
+ * as `providerOptions` (Anthropic thinking signatures, OpenAI Responses item
+ * metadata, DeepSeek reasoning tool continuations) and paired tool results.
+ *
+ * This is intentionally different from earlier-turn conversion, which drops
+ * reasoning/metadata because the same request/model is not being continued.
+ */
+export function buildContinuationAssistantMessages(
+  parts: unknown
+): ModelMessage[] {
+  if (!Array.isArray(parts)) return [];
+
+  // Assign effective step indexes. New rows store stepIndex on every part;
+  // older rows have it only on tool-call/tool-result, so text/reasoning after
+  // a tool result starts the next step.
+  let currentStep = 0;
+  let prevWasToolResult = false;
+  const effectiveSteps: number[] = [];
+  for (const raw of parts) {
+    const p =
+      raw && typeof raw === "object"
+        ? (raw as Record<string, unknown>)
+        : {};
+    if (typeof p.stepIndex === "number" && Number.isFinite(p.stepIndex)) {
+      currentStep = p.stepIndex;
+    } else if (
+      (p.type === "text" || p.type === "reasoning") &&
+      prevWasToolResult
+    ) {
+      currentStep += 1;
+    }
+    effectiveSteps.push(currentStep);
+    prevWasToolResult = p.type === "tool-result";
+  }
+
+  interface StepBucket {
+    assistant: Array<Record<string, unknown>>;
+    toolCallOrder: Map<string, number>;
+    results: Array<{ part: StoredToolResultPart; index: number }>;
+  }
+  const buckets = new Map<number, StepBucket>();
+  const getBucket = (step: number): StepBucket => {
+    let bucket = buckets.get(step);
+    if (!bucket) {
+      bucket = { assistant: [], toolCallOrder: new Map(), results: [] };
+      buckets.set(step, bucket);
+    }
+    return bucket;
+  };
+
+  // First assign assistant parts so tool-call order is known before results.
+  parts.forEach((raw, idx) => {
+    if (!raw || typeof raw !== "object") return;
+    const p = raw as Record<string, unknown>;
+    const step = effectiveSteps[idx];
+    const bucket = getBucket(step);
+    if (isStoredToolCallPart(raw)) {
+      const meta = raw.providerMetadata;
+      if (!bucket.toolCallOrder.has(raw.toolCallId)) {
+        bucket.toolCallOrder.set(raw.toolCallId, bucket.toolCallOrder.size);
+      }
+      bucket.assistant.push({
+        type: "tool-call",
+        toolCallId: raw.toolCallId,
+        toolName: raw.toolName,
+        input:
+          raw.input && typeof raw.input === "object"
+            ? raw.input
+            : {},
+        ...(meta && Object.keys(meta).length > 0
+          ? { providerOptions: meta }
+          : {}),
+      });
+    } else if (p.type === "reasoning" && typeof p.text === "string") {
+      const meta = p.providerMetadata;
+      if (p.text.length === 0 && !meta) return;
+      bucket.assistant.push({
+        type: "reasoning",
+        text: p.text,
+        ...(meta && Object.keys(meta).length > 0
+          ? { providerOptions: meta }
+          : {}),
+      });
+    } else if (p.type === "text" && typeof p.text === "string") {
+      const meta = p.providerMetadata;
+      if (p.text.length === 0 && !meta) return;
+      bucket.assistant.push({
+        type: "text",
+        text: p.text,
+        ...(meta && Object.keys(meta).length > 0
+          ? { providerOptions: meta }
+          : {}),
+      });
+    } else if (isStoredToolResultPart(raw)) {
+      bucket.results.push({ part: raw, index: idx });
+    }
+  });
+
+  const messages: ModelMessage[] = [];
+  const orderedSteps = [...buckets.keys()].sort((a, b) => a - b);
+  for (const step of orderedSteps) {
+    const bucket = buckets.get(step)!;
+    if (bucket.assistant.length > 0) {
+      messages.push({
+        role: "assistant",
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        content: bucket.assistant as any,
+      });
+    }
+    if (bucket.results.length > 0) {
+      const sorted = [...bucket.results].sort((a, b) => {
+        const ao = bucket.toolCallOrder.get(a.part.toolCallId);
+        const bo = bucket.toolCallOrder.get(b.part.toolCallId);
+        if (ao == null && bo == null) return a.index - b.index;
+        if (ao == null) return 1;
+        if (bo == null) return -1;
+        return ao - bo || a.index - b.index;
+      });
+      const content: ToolResultPart[] = sorted.map(({ part }) => ({
+        type: "tool-result",
+        toolCallId: part.toolCallId,
+        toolName: part.toolName,
+        output: toolResultOutput(part),
+        ...(part.providerMetadata &&
+        Object.keys(part.providerMetadata).length > 0
+          ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            { providerOptions: part.providerMetadata as any }
+          : {}),
+      }));
+      messages.push({ role: "tool", content });
+    }
+  }
+  return messages;
+}
+
 /**
  * Estimate token usage for an assembled ModelMessage[] array plus instructions.
  * Used by `prepareStep` to check the remaining context budget before each tool step.

@@ -1,19 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
-import {
-  createUIMessageStreamResponse,
-  generateId,
-  isStepCount,
-  streamText,
-  toUIMessageStream,
-  type TextStreamPart,
-  type ToolSet,
-} from "ai";
+import type { UIMessageChunk } from "ai";
 import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
-import { AIModelNotFoundError, resolveChatModel } from "@/lib/ai/registry";
+import {
+  AIModelNotFoundError,
+  resolveChatModel,
+  type ResolvedTaskModel,
+} from "@/lib/ai/registry";
 import {
   beginActiveCompaction,
   finishActiveCompaction,
@@ -22,46 +18,52 @@ import {
   type PendingChatRequest,
 } from "@/lib/ai/conversation/active";
 import {
-  MAX_TOOL_STEPS,
+  countToolSteps,
   estimateNextRequestTokens,
   estimateTokens,
   planCompactionRange,
   selectEffectiveCompaction,
   type BudgetMessage,
-  type StoredMessagePart,
-  type StoredProviderMetadata,
 } from "@/lib/ai/conversation/budget";
 import { runCompaction, type CompactionResult } from "@/lib/ai/conversation/compaction";
 import { prepareArticleSnapshots } from "@/lib/ai/conversation/snapshot";
 import {
+  buildContinuationAssistantMessages,
   buildConversationInstructions,
   buildConversationMessages,
-  estimateModelMessagesTokens,
   extractTextFromParts,
   type ContextItemInput,
   type HistoryMessageInput,
 } from "@/lib/ai/conversation/prompt";
+import { startAssistantReply } from "@/lib/ai/conversation/stream-reply";
 import {
-  MIN_READ_ARTICLE_TOKENS,
-  createStepToolBudget,
-  safeToolError,
-} from "@/lib/ai/tools/helpers";
-import { buildToolSet } from "@/lib/ai/tools/registry";
+  APPROVAL_ERROR_MESSAGES,
+  buildRejectionResultPart,
+  findToolCallStepIndex,
+  recoverConversation,
+} from "@/lib/ai/conversation/recovery";
+import {
+  ALLOWABLE_CONVERSATION_TOOLS,
+  executeApprovedToolCall,
+} from "@/lib/ai/tools/approvals";
 import {
   generateConversationTitle,
-  setFallbackConversationTitle,
 } from "@/lib/ai/conversation/title";
 
 const MAX_USER_CHARS = 20_000;
 const MAX_ARTICLES_PER_MESSAGE = 10;
-// Tool definitions are sent with every step but are not part of the messages.
-const TOOL_SCHEMA_TOKENS = 1_000;
-const STALE_STREAMING_MS = 10 * 60 * 1000;
 
 class ConversationDeletedError extends Error {
   constructor() {
     super("Conversation deleted");
     this.name = "ConversationDeletedError";
+  }
+}
+
+class AnswerConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AnswerConflictError";
   }
 }
 
@@ -109,10 +111,19 @@ const regenerateRequestSchema = requestBaseSchema.extend({
   messageId: z.string().trim().min(1).max(128),
 });
 
+const answerRequestSchema = z.object({
+  conversationId: z.string().trim().min(1).max(128),
+  action: z.literal("answer"),
+  messageId: z.string().trim().min(1).max(128),
+  approvalId: z.string().trim().min(1).max(128),
+  decision: z.enum(["approve", "reject", "allow"]),
+}).strict();
+
 const parsedChatRequestSchema = z.discriminatedUnion("action", [
   sendRequestSchema,
   editRequestSchema,
   regenerateRequestSchema,
+  answerRequestSchema,
 ]);
 
 // Plain sends from older clients omit `action`; default it so today's body stays valid.
@@ -128,48 +139,7 @@ const chatRequestSchema = z.preprocess((raw) => {
   return raw;
 }, parsedChatRequestSchema);
 
-interface LoopState {
-  toolStepLimitReached: boolean;
-  budgetLimitReached: boolean;
-}
-
-interface PersistedAccumulator {
-  parts: StoredMessagePart[];
-  inputTokens: number | null;
-  lastStepInputTokens: number | null;
-  outputTokens: number | null;
-  reasoningTokens: number | null;
-  sawAbort: boolean;
-  errorMessage: string | null;
-}
-
-function mergeMetadata(
-  existing: StoredProviderMetadata | undefined,
-  incoming: unknown
-): StoredProviderMetadata | undefined {
-  if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
-    return existing;
-  }
-  let sanitized: StoredProviderMetadata | null = null;
-  try {
-    sanitized = JSON.parse(JSON.stringify(incoming)) as StoredProviderMetadata;
-  } catch {
-    return existing;
-  }
-  if (!sanitized || typeof sanitized !== "object" || Array.isArray(sanitized)) {
-    return existing;
-  }
-  const merged: StoredProviderMetadata = existing ? { ...existing } : {};
-  for (const [providerKey, val] of Object.entries(sanitized)) {
-    if (val && typeof val === "object" && !Array.isArray(val)) {
-      merged[providerKey] = {
-        ...(merged[providerKey] ?? {}),
-        ...(val as Record<string, unknown>),
-      };
-    }
-  }
-  return Object.keys(merged).length > 0 ? merged : existing;
-}
+type ParsedChatRequest = z.infer<typeof parsedChatRequestSchema>;
 
 function sanitizeJsonValue(value: unknown): unknown {
   if (value === undefined) return null;
@@ -180,240 +150,14 @@ function sanitizeJsonValue(value: unknown): unknown {
   }
 }
 
-async function consumeAndPersist(opts: {
-  stream: ReadableStream<TextStreamPart<ToolSet>>;
-  conversationId: string;
-  userId: string;
-  assistantMessageId: string;
-  userText: string;
-  isFirstTurn: boolean;
-  controller: AbortController;
-  loopState: LoopState;
-  priorToolSteps?: number;
-}): Promise<void> {
-  const acc: PersistedAccumulator = {
-    parts: [],
-    inputTokens: null,
-    lastStepInputTokens: null,
-    outputTokens: null,
-    reasoningTokens: null,
-    sawAbort: false,
-    errorMessage: null,
-  };
-
-  let activeReasoningIndex = -1;
-  let activeTextIndex = -1;
-  let currentToolStepIndex = opts.priorToolSteps ?? 0;
-  let sawToolCallInStep = false;
-  const seenToolResultIds = new Set<string>();
-  const toolStepByCallId = new Map<string, number>();
-
-  const reader = opts.stream.getReader();
-  try {
-    while (true) {
-      const { done, value: part } = await reader.read();
-      if (done) break;
-
-      if (part.type === "reasoning-start") {
-        const meta = mergeMetadata(undefined, part.providerMetadata);
-        activeReasoningIndex =
-          acc.parts.push({
-            type: "reasoning",
-            text: "",
-            ...(meta ? { providerMetadata: meta } : {}),
-          }) - 1;
-      } else if (part.type === "reasoning-delta") {
-        if (activeReasoningIndex < 0) {
-          activeReasoningIndex =
-            acc.parts.push({ type: "reasoning", text: "" }) - 1;
-        }
-        const target = acc.parts[activeReasoningIndex];
-        if (target && target.type === "reasoning") {
-          target.text += part.text;
-          const meta = mergeMetadata(
-            target.providerMetadata,
-            part.providerMetadata
-          );
-          if (meta) target.providerMetadata = meta;
-        }
-      } else if (part.type === "reasoning-end") {
-        if (activeReasoningIndex >= 0) {
-          const target = acc.parts[activeReasoningIndex];
-          if (target && target.type === "reasoning") {
-            const meta = mergeMetadata(
-              target.providerMetadata,
-              part.providerMetadata
-            );
-            if (meta) target.providerMetadata = meta;
-          }
-        }
-        activeReasoningIndex = -1;
-      } else if (part.type === "text-start") {
-        const meta = mergeMetadata(undefined, part.providerMetadata);
-        activeTextIndex =
-          acc.parts.push({
-            type: "text",
-            text: "",
-            ...(meta ? { providerMetadata: meta } : {}),
-          }) - 1;
-      } else if (part.type === "text-delta") {
-        if (activeTextIndex < 0) {
-          activeTextIndex = acc.parts.push({ type: "text", text: "" }) - 1;
-        }
-        const target = acc.parts[activeTextIndex];
-        if (target && target.type === "text") {
-          target.text += part.text;
-          const meta = mergeMetadata(
-            target.providerMetadata,
-            part.providerMetadata
-          );
-          if (meta) target.providerMetadata = meta;
-        }
-      } else if (part.type === "text-end") {
-        if (activeTextIndex >= 0) {
-          const target = acc.parts[activeTextIndex];
-          if (target && target.type === "text") {
-            const meta = mergeMetadata(
-              target.providerMetadata,
-              part.providerMetadata
-            );
-            if (meta) target.providerMetadata = meta;
-          }
-        }
-        activeTextIndex = -1;
-      } else if (part.type === "tool-call") {
-        sawToolCallInStep = true;
-        toolStepByCallId.set(part.toolCallId, currentToolStepIndex);
-        const meta = mergeMetadata(undefined, part.providerMetadata);
-        acc.parts.push({
-          type: "tool-call",
-          toolCallId: part.toolCallId,
-          toolName: part.toolName,
-          input: sanitizeJsonValue(part.input),
-          stepIndex: currentToolStepIndex,
-          ...(meta ? { providerMetadata: meta } : {}),
-        });
-      } else if (part.type === "tool-result") {
-        if (!seenToolResultIds.has(part.toolCallId)) {
-          seenToolResultIds.add(part.toolCallId);
-          acc.parts.push({
-            type: "tool-result",
-            toolCallId: part.toolCallId,
-            toolName: part.toolName,
-            output: sanitizeJsonValue(part.output),
-            stepIndex:
-              toolStepByCallId.get(part.toolCallId) ?? currentToolStepIndex,
-          });
-        }
-      } else if (part.type === "tool-error") {
-        if (!seenToolResultIds.has(part.toolCallId)) {
-          seenToolResultIds.add(part.toolCallId);
-          acc.parts.push({
-            type: "tool-result",
-            toolCallId: part.toolCallId,
-            toolName: part.toolName,
-            isError: true,
-            errorText: safeToolError(part.error, "Tool execution failed."),
-            stepIndex:
-              toolStepByCallId.get(part.toolCallId) ?? currentToolStepIndex,
-          });
-        }
-      } else if (part.type === "finish-step") {
-        if (typeof part.usage?.inputTokens === "number") {
-          acc.lastStepInputTokens = part.usage.inputTokens;
-        }
-        if (sawToolCallInStep) {
-          currentToolStepIndex++;
-          sawToolCallInStep = false;
-        }
-      } else if (part.type === "finish") {
-        acc.inputTokens = part.totalUsage?.inputTokens ?? null;
-        acc.outputTokens = part.totalUsage?.outputTokens ?? null;
-        acc.reasoningTokens =
-          part.totalUsage?.outputTokenDetails?.reasoningTokens ?? null;
-      } else if (part.type === "abort") {
-        acc.sawAbort = true;
-      } else if (part.type === "error") {
-        acc.errorMessage =
-          part.error instanceof Error
-            ? part.error.message
-            : String(part.error || "Generation failed");
-      }
-    }
-  } catch (err) {
-    if (opts.controller.signal.aborted) {
-      acc.sawAbort = true;
-    } else {
-      acc.errorMessage =
-        err instanceof Error ? err.message : "Generation stream failed";
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const finalStatus =
-    acc.sawAbort || opts.controller.signal.aborted
-      ? "stopped"
-      : acc.errorMessage
-        ? "error"
-        : "complete";
-
-  // Keep reasoning parts that have providerMetadata even when text is empty
-  // (e.g. Anthropic `redacted_thinking`), and keep all tool-call/result parts.
-  const nonEmptyParts = acc.parts.filter((p) => {
-    if (p.type === "text") return p.text.length > 0;
-    if (p.type === "reasoning") {
-      return p.text.length > 0 || Boolean(p.providerMetadata);
-    }
-    return true;
-  });
-
-  const assistantText = nonEmptyParts
-    .filter((p): p is Extract<StoredMessagePart, { type: "text" }> => p.type === "text")
-    .map((p) => p.text)
-    .join("");
-
-  try {
-    await prisma.$transaction([
-      prisma.conversationMessage.update({
-        where: { id: opts.assistantMessageId },
-        data: {
-          parts: nonEmptyParts as unknown as Prisma.InputJsonValue,
-          status: finalStatus,
-          error: finalStatus === "error" ? acc.errorMessage : null,
-          inputTokens: acc.inputTokens,
-          lastStepInputTokens: acc.lastStepInputTokens ?? acc.inputTokens,
-          outputTokens: acc.outputTokens,
-          reasoningTokens: acc.reasoningTokens,
-          toolStepLimitReached: opts.loopState.toolStepLimitReached,
-          budgetLimitReached: opts.loopState.budgetLimitReached,
-        },
-      }),
-      prisma.conversation.update({
-        where: { id: opts.conversationId },
-        data: { lastMessageAt: new Date() },
-      }),
-    ]);
-  } catch (err) {
-    console.error("[Chat] Failed to persist assistant message:", err);
-  } finally {
-    unregisterActiveGeneration(opts.conversationId, opts.controller);
-  }
-
-  // D17: generate a title asynchronously after the first completed turn; a
-  // stopped or failed first turn falls back to the first user message.
-  if (opts.isFirstTurn) {
-    if (finalStatus === "complete") {
-      void generateConversationTitle(
-        opts.userId,
-        opts.conversationId,
-        opts.userText,
-        assistantText
-      );
-    } else {
-      void setFallbackConversationTitle(opts.userId, opts.conversationId, opts.userText);
-    }
-  }
+function hasToolResultPart(parts: unknown[], toolCallId: string): boolean {
+  return parts.some(
+    (p) =>
+      p &&
+      typeof p === "object" &&
+      (p as { type?: unknown }).type === "tool-result" &&
+      (p as { toolCallId?: unknown }).toolCallId === toolCallId
+  );
 }
 
 export async function POST(req: NextRequest): Promise<Response> {
@@ -423,24 +167,49 @@ export async function POST(req: NextRequest): Promise<Response> {
   }
   const userId = session.user.id;
 
-  const rl = await checkRateLimit(`ai:chat:${userId}`, 30, 60);
-  if (!rl.allowed) {
-    return NextResponse.json(
-      { error: "Rate limit exceeded. Try again later." },
-      { status: 429, headers: rateLimitHeaders(rl, 30) }
-    );
+  let raw: unknown;
+  try {
+    raw = await req.json();
+  } catch {
+    return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
   }
 
-  let body: z.infer<typeof parsedChatRequestSchema>;
+  const rawAction =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>).action
+      : undefined;
+
+  // Send/edit/regenerate always count against the chat rate limit. Answers
+  // only count when they will resume generation (checked inside handleAnswer).
+  if (rawAction !== "answer") {
+    const rl = await checkRateLimit(`ai:chat:${userId}`, 30, 60);
+    if (!rl.allowed) {
+      return NextResponse.json(
+        { error: "Rate limit exceeded. Try again later." },
+        { status: 429, headers: rateLimitHeaders(rl, 30) }
+      );
+    }
+  }
+
+  let body: ParsedChatRequest;
   try {
-    const raw = await req.json();
-    body = chatRequestSchema.parse(raw) as z.infer<typeof parsedChatRequestSchema>;
+    body = chatRequestSchema.parse(raw) as ParsedChatRequest;
   } catch (err) {
     const message =
       err instanceof z.ZodError ? err.issues[0].message : "Invalid request body";
     return NextResponse.json({ error: message }, { status: 400 });
   }
 
+  if (body.action === "answer") {
+    return handleAnswer(body, userId);
+  }
+  return handleChatRequest(body, userId);
+}
+
+async function handleChatRequest(
+  body: Exclude<ParsedChatRequest, { action: "answer" }>,
+  userId: string
+): Promise<Response> {
   let userText: string | null = null;
   if (body.action === "send" || body.action === "edit") {
     userText = body.message.parts.map((p) => p.text).join("").trim();
@@ -465,6 +234,11 @@ export async function POST(req: NextRequest): Promise<Response> {
   }
   if (body.action !== "send" && !existingConv) {
     return NextResponse.json({ error: "Message not found" }, { status: 404 });
+  }
+
+  // Recover interrupted uploads/approvals before registering this request.
+  if (existingConv) {
+    await recoverConversation(existingConv.id);
   }
 
   // Enforce one active generation/compaction per conversation (I5)
@@ -498,6 +272,11 @@ export async function POST(req: NextRequest): Promise<Response> {
             omittedTurns: true,
             truncatedItemIds: true,
             createdAt: true,
+            toolApprovals: {
+              where: { status: "pending" },
+              orderBy: { order: "asc" },
+              select: { id: true, toolCallId: true, toolName: true },
+            },
           },
         }),
         prisma.conversationContextItem.findMany({
@@ -533,6 +312,52 @@ export async function POST(req: NextRequest): Promise<Response> {
 
     const firstExistingUserId =
       existingMessages.find((m) => m.role === "user")?.id ?? null;
+
+    // Sending a new message rejects all pending approval requests in the same
+    // transaction that saves the message. Build the prompt from the patched
+    // history so the model already sees the rejections.
+    const pendingRowsToReject =
+      body.action === "send"
+        ? existingMessages.flatMap((m) =>
+            m.toolApprovals.map((a) => ({
+              ...a,
+              messageId: m.id,
+              messageStatus: m.status,
+            }))
+          )
+        : [];
+
+    const patchedMessages: LoadedMessage[] = existingMessages.map((m) => {
+      if (body.action !== "send" || m.toolApprovals.length === 0) return m;
+      const parts: unknown[] = Array.isArray(m.parts) ? [...m.parts] : [];
+      for (const approval of m.toolApprovals) {
+        if (hasToolResultPart(parts, approval.toolCallId)) continue;
+        parts.push(
+          buildRejectionResultPart(
+            parts,
+            approval.toolCallId,
+            approval.toolName,
+            APPROVAL_ERROR_MESSAGES.rejectedByNewMessage
+          )
+        );
+      }
+      return {
+        ...m,
+        parts: parts as unknown as LoadedMessage["parts"],
+        status: m.status === "awaiting_approval" ? "complete" : m.status,
+      };
+    });
+
+    const patchedRejectedAwaitingFirst =
+      body.action === "send"
+        ? patchedMessages.find(
+            (m) =>
+              m.role === "assistant" &&
+              m.status === "complete" &&
+              existingMessages.find((e) => e.id === m.id)?.status ===
+                "awaiting_approval"
+          ) ?? null
+        : null;
 
     let targetMessage: LoadedMessage | null = null;
     let precedingUserMessage: LoadedMessage | null = null;
@@ -580,7 +405,7 @@ export async function POST(req: NextRequest): Promise<Response> {
     }
 
     // Resolve the selected model (or the "chat" task default) before writes (I14)
-    let resolved;
+    let resolved: ResolvedTaskModel | null;
     try {
       resolved = await resolveChatModel(userId, {
         modelId: body.modelId,
@@ -619,6 +444,9 @@ export async function POST(req: NextRequest): Promise<Response> {
     const ownerIdOf = (item: LoadedContextItem): string | null =>
       item.messageId ?? firstExistingUserId;
 
+    const historyMessages =
+      body.action === "send" ? patchedMessages : existingMessages;
+
     let remainingExistingItems: LoadedContextItem[];
     let deleteContextItemIds: string[] = [];
     let keptTargetItems: LoadedContextItem[] = [];
@@ -638,8 +466,8 @@ export async function POST(req: NextRequest): Promise<Response> {
       const lastSeq = existingMessages.at(-1)?.seq ?? 0;
       newUserSeq = lastSeq + 1;
       assistantSeq = lastSeq + 2;
-      baseHistoryMessages = existingMessages;
-      compactableSourceMessages = existingMessages;
+      baseHistoryMessages = historyMessages;
+      compactableSourceMessages = historyMessages;
       compactionBeforeSeq = newUserSeq;
       trailingMessages = [{ role: "user", parts: body.message.parts }];
       snapshotOwnerMessageId = body.message.id;
@@ -712,7 +540,7 @@ export async function POST(req: NextRequest): Promise<Response> {
     );
     const newSnapshots = preparedSnapshots
       .filter((s) => !remainingArticleIds.has(s.articleId))
-      .map((s) => ({ id: generateId(), ...s }));
+      .map((s) => ({ id: crypto.randomUUID(), ...s }));
 
     if (body.action === "edit") {
       if (
@@ -745,7 +573,7 @@ export async function POST(req: NextRequest): Promise<Response> {
       compactionBeforeSeq
     );
 
-    const budgetMessages: BudgetMessage[] = existingMessages.map((m) => ({
+    const budgetMessages: BudgetMessage[] = historyMessages.map((m) => ({
       ...m,
       role: m.role as "user" | "assistant",
     }));
@@ -845,9 +673,6 @@ export async function POST(req: NextRequest): Promise<Response> {
         }
       }
 
-      // Synchronously check abort and switch back to "generating" right before
-      // the DB transaction so a stop is either a clean cancel or a normal
-      // stopped reply.
       const proceedToGenerate = finishActiveCompaction(
         body.conversationId,
         controller
@@ -913,12 +738,12 @@ export async function POST(req: NextRequest): Promise<Response> {
     // Skip title generation when an existing title (including a rename) is present.
     const isFirstTurn = structuralFirstTurn && !existingConv?.title;
 
-    const assistantMessageId = generateId();
+    const assistantMessageId = crypto.randomUUID();
     const now = new Date();
 
     // All writes happen in one transaction after the model is resolved,
     // compaction finishes, and the prompt is built; any earlier failure leaves
-    // existing history untouched.
+    // existing history and pending approvals untouched.
     await prisma.$transaction(async (tx) => {
       if (!existingConv) {
         await tx.conversation.create({
@@ -934,15 +759,39 @@ export async function POST(req: NextRequest): Promise<Response> {
         }
       }
 
-      // Expire any stale "streaming" placeholders older than 10 minutes (I6)
-      await tx.conversationMessage.updateMany({
-        where: {
-          conversationId: body.conversationId,
-          status: "streaming",
-          createdAt: { lt: new Date(Date.now() - STALE_STREAMING_MS) },
-        },
-        data: { status: "error", error: "Generation timed out" },
-      });
+      if (body.action === "send") {
+        if (pendingRowsToReject.length > 0) {
+          const rejectIds = pendingRowsToReject.map((a) => a.id);
+          const updated = await tx.conversationToolApproval.updateMany({
+            where: { id: { in: rejectIds }, status: "pending" },
+            data: {
+              status: "rejected",
+              error: APPROVAL_ERROR_MESSAGES.rejectedByNewMessage,
+              answeredAt: now,
+            },
+          });
+          if (updated.count !== rejectIds.length) {
+            throw new AnswerConflictError(
+              "A pending approval request changed while sending the message."
+            );
+          }
+          for (const msg of patchedMessages) {
+            if (msg.toolApprovals.length === 0) continue;
+            await tx.conversationMessage.updateMany({
+              where: {
+                id: msg.id,
+                status:
+                  existingMessages.find((e) => e.id === msg.id)?.status ?? "",
+              },
+              data: {
+                parts: msg.parts as Prisma.InputJsonValue,
+                status: msg.status,
+                error: null,
+              },
+            });
+          }
+        }
+      }
 
       if (body.action === "edit") {
         // Explicit delete because targetMessage is updated in place rather than
@@ -1051,6 +900,7 @@ export async function POST(req: NextRequest): Promise<Response> {
           role: "assistant",
           parts: [],
           status: "streaming",
+          streamingStartedAt: now,
           modelId: resolved.record.id,
           modelLabel: resolved.label,
           effort: resolved.effort,
@@ -1066,141 +916,80 @@ export async function POST(req: NextRequest): Promise<Response> {
       });
     });
 
-    const loopState: LoopState = {
-      toolStepLimitReached: false,
-      budgetLimitReached: false,
-    };
-    const priorToolSteps = 0;
-    const stepBudget = createStepToolBudget(compactionThreshold);
-    const tools = toolsEnabled
-      ? buildToolSet({
-          userId,
-          compactionThreshold,
-          stepBudget,
-          scrapedCache: new Map<string, string>(),
-        })
-      : undefined;
+    if (
+      body.action === "send" &&
+      patchedRejectedAwaitingFirst &&
+      existingConv &&
+      !existingConv.title
+    ) {
+      const firstUserText =
+        existingMessages.find((m) => m.role === "user")?.parts;
+      const rejectedAssistantText = Array.isArray(patchedRejectedAwaitingFirst.parts)
+        ? patchedRejectedAwaitingFirst.parts
+            .filter(
+              (p): p is { type: "text"; text: string } =>
+                Boolean(
+                  p &&
+                    typeof p === "object" &&
+                    (p as { type?: unknown }).type === "text" &&
+                    typeof (p as { text?: unknown }).text === "string"
+                )
+            )
+            .map((p) => p.text)
+            .join("")
+        : "";
+      if (firstUserText) {
+        const text = Array.isArray(firstUserText)
+          ? firstUserText
+              .filter(
+                (p): p is { type: "text"; text: string } =>
+                  Boolean(
+                    p &&
+                      typeof p === "object" &&
+                      (p as { type?: unknown }).type === "text" &&
+                      typeof (p as { text?: unknown }).text === "string"
+                  )
+              )
+              .map((p) => p.text)
+              .join("")
+          : "";
+        if (text.trim()) {
+          void generateConversationTitle(
+            userId,
+            body.conversationId,
+            text.trim(),
+            rejectedAssistantText
+          );
+        }
+      }
+    }
 
-    const result = streamText({
-      model: resolved.model,
+    const response = startAssistantReply({
+      userId,
+      conversationId: body.conversationId,
+      assistantMessageId,
+      resolved,
       instructions,
       messages,
       maxOutputTokens,
-      abortSignal: controller.signal,
-      ...(tools
-        ? {
-            tools,
-            stopWhen: isStepCount(MAX_TOOL_STEPS - priorToolSteps + 1),
-            prepareStep: async ({ stepNumber, messages: stepMessages }) => {
-              const totalStepIndex = priorToolSteps + stepNumber;
-              if (totalStepIndex >= MAX_TOOL_STEPS) {
-                loopState.toolStepLimitReached = true;
-                return {
-                  toolChoice: "none" as const,
-                  messages: [
-                    ...stepMessages,
-                    {
-                      role: "user" as const,
-                      content: `You have reached the tool step limit (${MAX_TOOL_STEPS} steps). Do not call any more tools. Summarize your progress and answer with the information gathered so far.`,
-                    },
-                  ],
-                };
-              }
-
-              const estimatedStepTokens = estimateModelMessagesTokens(
-                instructions,
-                stepMessages
-              );
-              const remainingBudget =
-                compactionThreshold - estimatedStepTokens - TOOL_SCHEMA_TOKENS;
-              if (remainingBudget < MIN_READ_ARTICLE_TOKENS) {
-                loopState.budgetLimitReached = true;
-                return {
-                  toolChoice: "none" as const,
-                  messages: [
-                    ...stepMessages,
-                    {
-                      role: "user" as const,
-                      content:
-                        "The conversation has reached its context budget limit. Do not call any more tools. Answer the user using the information gathered so far.",
-                    },
-                  ],
-                };
-              }
-
-              stepBudget.reset(remainingBudget);
-              return {};
-            },
-          }
-        : {}),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ...(resolved.providerOptions ? { providerOptions: resolved.providerOptions as any } : {}),
-    });
-
-    // Server-side tee: runs independently of client connection so closing the
-    // tab still finishes generation and persists parts + usage (D19).
-    generationStarted = true;
-    void consumeAndPersist({
-      stream: result.stream,
-      conversationId: body.conversationId,
-      userId,
-      assistantMessageId,
-      userText: titleUserText,
-      isFirstTurn,
+      compactionThreshold,
+      toolsEnabled,
       controller,
-      loopState,
-      priorToolSteps,
-    }).catch((err) => {
-      console.error("[Chat] Failed to persist assistant message:", err);
-      unregisterActiveGeneration(body.conversationId, controller);
+      isFirstTurn,
+      titleUserText,
+      priorToolSteps: 0,
+      seenToolCallIds: new Set<string>(),
+      omittedTurns,
+      truncatedItemIds,
     });
-
-    let lastStepInputTokens: number | null = null;
-    const uiStream = toUIMessageStream({
-      stream: result.stream,
-      sendReasoning: true,
-      generateMessageId: () => assistantMessageId,
-      messageMetadata: ({ part }) => {
-        if (part.type === "start") {
-          return {
-            modelId: resolved.record.id,
-            modelLabel: resolved.label,
-            effort: resolved.effort,
-            omittedTurns,
-            truncatedItemIds,
-          };
-        }
-        if (part.type === "finish-step") {
-          if (typeof part.usage?.inputTokens === "number") {
-            lastStepInputTokens = part.usage.inputTokens;
-          }
-          return undefined;
-        }
-        if (part.type === "finish") {
-          return {
-            modelId: resolved.record.id,
-            modelLabel: resolved.label,
-            effort: resolved.effort,
-            omittedTurns,
-            truncatedItemIds,
-            inputTokens: part.totalUsage?.inputTokens ?? null,
-            lastStepInputTokens:
-              lastStepInputTokens ?? part.totalUsage?.inputTokens ?? null,
-            outputTokens: part.totalUsage?.outputTokens ?? null,
-            reasoningTokens:
-              part.totalUsage?.outputTokenDetails?.reasoningTokens ?? null,
-            toolStepLimitReached: loopState.toolStepLimitReached,
-            budgetLimitReached: loopState.budgetLimitReached,
-          };
-        }
-        return undefined;
-      },
-    });
-
-    return createUIMessageStreamResponse({ stream: uiStream });
+    generationStarted = true;
+    return response;
   } catch (err) {
     if (err instanceof ConversationDeletedError) {
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+    if (err instanceof AnswerConflictError) {
+      return NextResponse.json({ error: err.message }, { status: 409 });
     }
     console.error("[Chat] Error starting generation:", err);
     const msg = err instanceof Error ? err.message : "Failed to start conversation";
@@ -1208,6 +997,764 @@ export async function POST(req: NextRequest): Promise<Response> {
   } finally {
     if (!generationStarted) {
       unregisterActiveGeneration(body.conversationId, controller);
+    }
+  }
+}
+
+type LoadedApprovalRow = {
+  id: string;
+  toolCallId: string;
+  toolName: string;
+  input: unknown;
+  preview: unknown;
+  order: number;
+  status: string;
+};
+
+type AnsweredRowForUi = {
+  toolCallId: string;
+  toolName: string;
+  status: "done" | "failed" | "rejected";
+  output: unknown;
+  errorText: string | null;
+};
+
+async function handleAnswer(
+  body: z.infer<typeof answerRequestSchema>,
+  userId: string
+): Promise<Response> {
+  const conv = await prisma.conversation.findUnique({
+    where: { id: body.conversationId },
+    select: { id: true, userId: true, title: true },
+  });
+  if (!conv || conv.userId !== userId) {
+    return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+  }
+
+  await recoverConversation(conv.id);
+
+  const controller = registerActiveGeneration(conv.id);
+  if (!controller) {
+    return NextResponse.json(
+      { error: "A response is already being generated for this conversation" },
+      { status: 409 }
+    );
+  }
+
+  let streamStarted = false;
+
+  try {
+    const message = await prisma.conversationMessage.findFirst({
+      where: { id: body.messageId, conversationId: conv.id },
+      select: {
+        id: true,
+        seq: true,
+        role: true,
+        status: true,
+        parts: true,
+        modelId: true,
+        modelLabel: true,
+        effort: true,
+        inputTokens: true,
+        lastStepInputTokens: true,
+        outputTokens: true,
+        reasoningTokens: true,
+        omittedTurns: true,
+        truncatedItemIds: true,
+        toolStepLimitReached: true,
+        budgetLimitReached: true,
+      },
+    });
+    if (!message) {
+      return NextResponse.json({ error: "Message not found" }, { status: 404 });
+    }
+    const lastMessage = await prisma.conversationMessage.findFirst({
+      where: { conversationId: conv.id },
+      orderBy: { seq: "desc" },
+      select: { id: true },
+    });
+    if (
+      message.role !== "assistant" ||
+      message.status !== "awaiting_approval" ||
+      lastMessage?.id !== message.id
+    ) {
+      return NextResponse.json(
+        { error: "This reply is not waiting for approval" },
+        { status: 409 }
+      );
+    }
+
+    const row = await prisma.conversationToolApproval.findFirst({
+      where: {
+        id: body.approvalId,
+        conversationId: conv.id,
+        messageId: message.id,
+      },
+      select: {
+        id: true,
+        toolCallId: true,
+        toolName: true,
+        input: true,
+        preview: true,
+        order: true,
+        status: true,
+      },
+    });
+    if (!row) {
+      return NextResponse.json(
+        { error: "Approval request not found" },
+        { status: 404 }
+      );
+    }
+    if (row.status !== "pending") {
+      return NextResponse.json(
+        { error: "This approval request has already been answered" },
+        { status: 409 }
+      );
+    }
+    if (
+      body.decision === "allow" &&
+      !ALLOWABLE_CONVERSATION_TOOLS.has(row.toolName)
+    ) {
+      return NextResponse.json(
+        { error: "This tool cannot be allowed for the conversation" },
+        { status: 400 }
+      );
+    }
+
+    const pendingRows = await prisma.conversationToolApproval.findMany({
+      where: { messageId: message.id, status: "pending" },
+      orderBy: { order: "asc" },
+      select: {
+        id: true,
+        toolCallId: true,
+        toolName: true,
+        input: true,
+        preview: true,
+        order: true,
+        status: true,
+      },
+    });
+
+    const affectedIds =
+      body.decision === "allow"
+        ? pendingRows
+            .filter((r) => r.toolName === row.toolName)
+            .map((r) => r.id)
+        : [row.id];
+    const remainingPendingCount = pendingRows.filter(
+      (r) => !affectedIds.includes(r.id)
+    ).length;
+    const willResume = remainingPendingCount === 0;
+
+    // If this answer resumes generation, make the refusable checks before
+    // writing anything. The row stays pending on any failure.
+    let resolved: ResolvedTaskModel | null = null;
+    if (willResume) {
+      const rl = await checkRateLimit(`ai:chat:${userId}`, 30, 60);
+      if (!rl.allowed) {
+        return NextResponse.json(
+          { error: "Rate limit exceeded. Try again later." },
+          { status: 429, headers: rateLimitHeaders(rl, 30) }
+        );
+      }
+      if (!message.modelId) {
+        return NextResponse.json(
+          {
+            error:
+              "The original model for this reply is no longer available. Regenerate this reply or send a new message.",
+            code: "model_unavailable",
+          },
+          { status: 409 }
+        );
+      }
+      try {
+        resolved = await resolveChatModel(userId, {
+          modelId: message.modelId,
+          effort: (message.effort as "off" | "low" | "medium" | "high" | null) ?? undefined,
+        });
+      } catch (err) {
+        if (err instanceof AIModelNotFoundError) {
+          return NextResponse.json(
+            {
+              error:
+                "The original model for this reply was deleted. Regenerate this reply or send a new message.",
+              code: "model_unavailable",
+            },
+            { status: 409 }
+          );
+        }
+        const msg =
+          err instanceof Error ? err.message : "Failed to load the original model";
+        return NextResponse.json({ error: msg }, { status: 503 });
+      }
+      if (!resolved) {
+        return NextResponse.json(
+          {
+            error:
+              "The original model for this reply is not configured. Regenerate this reply or send a new message.",
+            code: "model_unavailable",
+          },
+          { status: 409 }
+        );
+      }
+    }
+
+    if (controller.signal.aborted) {
+      return NextResponse.json({
+        data: { stopped: true, pending: remainingPendingCount },
+      });
+    }
+
+    const now = new Date();
+    const answeredForUi: AnsweredRowForUi[] = [];
+
+    if (body.decision === "reject") {
+      try {
+        await prisma.$transaction(async (tx) => {
+          const updated = await tx.conversationToolApproval.updateMany({
+            where: { id: row.id, messageId: message.id, status: "pending" },
+            data: {
+              status: "rejected",
+              error: APPROVAL_ERROR_MESSAGES.rejected,
+              answeredAt: now,
+            },
+          });
+          if (updated.count !== 1) {
+            throw new AnswerConflictError(
+              "This approval request has already been answered"
+            );
+          }
+          const fresh = await tx.conversationMessage.findUnique({
+            where: { id: message.id },
+            select: { parts: true },
+          });
+          if (!fresh) throw new AnswerConflictError("Message not found");
+          const parts: unknown[] = Array.isArray(fresh.parts) ? [...fresh.parts] : [];
+          if (!hasToolResultPart(parts, row.toolCallId)) {
+            parts.push(
+              buildRejectionResultPart(parts, row.toolCallId, row.toolName)
+            );
+          }
+          await tx.conversationMessage.update({
+            where: { id: message.id },
+            data: { parts: parts as Prisma.InputJsonValue },
+          });
+        });
+      } catch (err) {
+        if (err instanceof AnswerConflictError) {
+          return NextResponse.json({ error: err.message }, { status: 409 });
+        }
+        throw err;
+      }
+      answeredForUi.push({
+        toolCallId: row.toolCallId,
+        toolName: row.toolName,
+        status: "rejected",
+        output: null,
+        errorText: APPROVAL_ERROR_MESSAGES.rejected,
+      });
+
+      if (remainingPendingCount > 0) {
+        return NextResponse.json({ data: { pending: remainingPendingCount } });
+      }
+      if (controller.signal.aborted) {
+        await prisma.conversationMessage.updateMany({
+          where: { id: message.id, status: "awaiting_approval" },
+          data: { status: "stopped", error: null },
+        });
+        return NextResponse.json({ data: { stopped: true, pending: 0 } });
+      }
+    } else {
+      // approve / allow: claim atomically before executing anything.
+      try {
+        await prisma.$transaction(async (tx) => {
+          if (body.decision === "allow") {
+            const freshConv = await tx.conversation.findUnique({
+              where: { id: conv.id },
+              select: { allowedTools: true },
+            });
+            if (!freshConv) throw new AnswerConflictError("Conversation not found");
+            if (!freshConv.allowedTools.includes(row.toolName)) {
+              await tx.conversation.update({
+                where: { id: conv.id },
+                data: { allowedTools: { push: row.toolName } },
+              });
+            }
+            const updated = await tx.conversationToolApproval.updateMany({
+              where: {
+                id: { in: affectedIds },
+                messageId: message.id,
+                status: "pending",
+              },
+              data: { status: "executing", answeredAt: now },
+            });
+            if (updated.count !== affectedIds.length) {
+              throw new AnswerConflictError(
+                "One or more approval requests were already answered"
+              );
+            }
+          } else {
+            const updated = await tx.conversationToolApproval.updateMany({
+              where: { id: row.id, messageId: message.id, status: "pending" },
+              data: { status: "executing", answeredAt: now },
+            });
+            if (updated.count !== 1) {
+              throw new AnswerConflictError(
+                "This approval request has already been answered"
+              );
+            }
+          }
+        });
+      } catch (err) {
+        if (err instanceof AnswerConflictError) {
+          return NextResponse.json({ error: err.message }, { status: 409 });
+        }
+        throw err;
+      }
+
+      const claimedRows: LoadedApprovalRow[] = await prisma.conversationToolApproval.findMany({
+        where: { id: { in: affectedIds } },
+        orderBy: { order: "asc" },
+        select: {
+          id: true,
+          toolCallId: true,
+          toolName: true,
+          input: true,
+          preview: true,
+          order: true,
+          status: true,
+        },
+      });
+
+      let stoppedDuringExecution = false;
+      let executionError: string | null = null;
+      for (let i = 0; i < claimedRows.length; i++) {
+        const claimed = claimedRows[i];
+        if (controller.signal.aborted) {
+          stoppedDuringExecution = true;
+          const unstartedIds = claimedRows.slice(i).map((r) => r.id);
+          if (unstartedIds.length > 0) {
+            await prisma.conversationToolApproval
+              .updateMany({
+                where: { id: { in: unstartedIds }, status: "executing" },
+                data: { status: "pending", answeredAt: null },
+              })
+              .catch(() => {});
+          }
+          break;
+        }
+
+        let outcome: { output: unknown; errorText: string | null };
+        try {
+          outcome = await executeApprovedToolCall({
+            userId,
+            conversationId: conv.id,
+            messageId: message.id,
+            toolName: claimed.toolName,
+            input: claimed.input,
+          });
+        } catch (err) {
+          const msg =
+            err instanceof Error ? err.message : "Tool execution failed.";
+          outcome = { output: { error: msg }, errorText: msg };
+        }
+        const status = outcome.errorText ? "failed" : "done";
+        const error = outcome.errorText;
+        const resultJson = sanitizeJsonValue(outcome.output);
+
+        try {
+          await prisma.$transaction(async (tx) => {
+            const updated = await tx.conversationToolApproval.updateMany({
+              where: { id: claimed.id, status: "executing" },
+              data: {
+                status,
+                error,
+                result: resultJson as Prisma.InputJsonValue,
+              },
+            });
+            if (updated.count !== 1) {
+              throw new AnswerConflictError(
+                "Approval state changed while executing"
+              );
+            }
+            const fresh = await tx.conversationMessage.findUnique({
+              where: { id: message.id },
+              select: { parts: true },
+            });
+            if (!fresh) throw new AnswerConflictError("Message not found");
+            const parts: unknown[] = Array.isArray(fresh.parts) ? [...fresh.parts] : [];
+            if (!hasToolResultPart(parts, claimed.toolCallId)) {
+              const stepIndex = findToolCallStepIndex(parts, claimed.toolCallId);
+              parts.push({
+                type: "tool-result",
+                toolCallId: claimed.toolCallId,
+                toolName: claimed.toolName,
+                output: resultJson,
+                ...(stepIndex !== undefined ? { stepIndex } : {}),
+              });
+            }
+            await tx.conversationMessage.update({
+              where: { id: message.id },
+              data: { parts: parts as Prisma.InputJsonValue },
+            });
+          });
+        } catch (err) {
+          console.error("[Answer] Failed to save executed action:", err);
+          executionError =
+            err instanceof Error ? err.message : "Failed to save action result.";
+          const unstartedIds = claimedRows.slice(i + 1).map((r) => r.id);
+          if (unstartedIds.length > 0) {
+            await prisma.conversationToolApproval
+              .updateMany({
+                where: { id: { in: unstartedIds }, status: "executing" },
+                data: { status: "pending", answeredAt: null },
+              })
+              .catch(() => {});
+          }
+          break;
+        }
+
+        answeredForUi.push({
+          toolCallId: claimed.toolCallId,
+          toolName: claimed.toolName,
+          status,
+          output: resultJson,
+          errorText: error,
+        });
+      }
+
+      if (executionError) {
+        try {
+          await prisma.conversationMessage.updateMany({
+            where: {
+              id: message.id,
+              status: { in: ["awaiting_approval", "streaming"] },
+            },
+            data: { status: "error", error: executionError, streamingStartedAt: null },
+          });
+        } catch {
+          /* ignore */
+        }
+        return NextResponse.json({ error: executionError }, { status: 500 });
+      }
+
+      if (stoppedDuringExecution || controller.signal.aborted) {
+        const pendingNow = await prisma.conversationToolApproval.count({
+          where: { messageId: message.id, status: "pending" },
+        });
+        if (pendingNow === 0) {
+          await prisma.conversationMessage.updateMany({
+            where: { id: message.id, status: "awaiting_approval" },
+            data: { status: "stopped", error: null, streamingStartedAt: null },
+          });
+        }
+        return NextResponse.json({
+          data: { stopped: true, pending: pendingNow },
+        });
+      }
+
+      const pendingNow = await prisma.conversationToolApproval.count({
+        where: { messageId: message.id, status: "pending" },
+      });
+      if (pendingNow > 0) {
+        return NextResponse.json({ data: { pending: pendingNow } });
+      }
+    }
+
+    // No pending requests remain: set the same assistant message back to
+    // streaming and continue the reply with its original model/effort.
+    if (!resolved) {
+      await prisma.conversationMessage
+        .updateMany({
+          where: { id: message.id, status: "awaiting_approval" },
+          data: {
+            status: "error",
+            error:
+              "The original model for this reply is no longer available. Regenerate this reply or send a new message.",
+          },
+        })
+        .catch(() => {});
+      return NextResponse.json(
+        {
+          error:
+            "The original model for this reply is no longer available. Regenerate this reply or send a new message.",
+          code: "model_unavailable",
+        },
+        { status: 409 }
+      );
+    }
+
+    try {
+      await prisma.conversationMessage.updateMany({
+        where: { id: message.id, status: "awaiting_approval" },
+        data: {
+          status: "streaming",
+          streamingStartedAt: new Date(),
+          error: null,
+        },
+      });
+
+      const [
+        freshMessage,
+        freshMessages,
+        freshContextItems,
+        freshCompactions,
+        aiSettings,
+        freshConv,
+      ] = await Promise.all([
+        prisma.conversationMessage.findUnique({
+          where: { id: message.id },
+          select: {
+            id: true,
+            seq: true,
+            status: true,
+            parts: true,
+            modelId: true,
+            effort: true,
+            inputTokens: true,
+            lastStepInputTokens: true,
+            outputTokens: true,
+            reasoningTokens: true,
+            omittedTurns: true,
+            truncatedItemIds: true,
+            toolStepLimitReached: true,
+            budgetLimitReached: true,
+          },
+        }),
+        prisma.conversationMessage.findMany({
+          where: { conversationId: conv.id },
+          orderBy: { seq: "asc" },
+          select: {
+            id: true,
+            seq: true,
+            role: true,
+            parts: true,
+            modelId: true,
+          },
+        }),
+        prisma.conversationContextItem.findMany({
+          where: { conversationId: conv.id },
+          orderBy: { createdAt: "asc" },
+          select: {
+            id: true,
+            title: true,
+            url: true,
+            sourceName: true,
+            content: true,
+          },
+        }),
+        prisma.conversationCompaction.findMany({
+          where: { conversationId: conv.id },
+          select: {
+            id: true,
+            throughMessageId: true,
+            summary: true,
+            createdAt: true,
+            throughMessage: { select: { seq: true } },
+          },
+        }),
+        prisma.aISettings.findUnique({
+          where: { userId },
+          select: { language: true },
+        }),
+        prisma.conversation.findUnique({
+          where: { id: conv.id },
+          select: { title: true },
+        }),
+      ]);
+
+      if (!freshMessage) {
+        throw new Error("Message not found");
+      }
+
+      const language = aiSettings?.language || "en";
+      const toolsEnabled = Boolean(resolved.record.supportsTools);
+      const instructions = buildConversationInstructions(
+        language,
+        new Date(),
+        { toolsEnabled }
+      );
+
+      const earlierMessages = freshMessages.filter(
+        (m) => m.seq < freshMessage.seq
+      );
+
+      const effectiveCompaction = selectEffectiveCompaction(
+        freshCompactions.map((c) => ({
+          id: c.id,
+          throughMessageId: c.throughMessageId,
+          throughSeq: c.throughMessage.seq,
+          summary: c.summary,
+          createdAt: c.createdAt,
+        })),
+        freshMessage.seq
+      );
+
+      const historyForPrompt: HistoryMessageInput[] = earlierMessages
+        .filter(
+          (m) => m.seq > (effectiveCompaction?.throughSeq ?? -Infinity)
+        )
+        .map((m) => ({
+          role: m.role as "user" | "assistant",
+          parts: m.parts,
+          modelId: m.modelId,
+        }));
+
+      const contextItemsForPrompt: ContextItemInput[] = freshContextItems.map(
+        (i) => ({
+          id: i.id,
+          title: i.title,
+          url: i.url,
+          sourceName: i.sourceName,
+          content: i.content,
+        })
+      );
+
+      const {
+        messages: baseMessages,
+        maxOutputTokens,
+        compactionThreshold,
+      } = buildConversationMessages({
+        contextItems: contextItemsForPrompt,
+        summary: effectiveCompaction?.summary ?? null,
+        history: historyForPrompt,
+        contextLength: resolved.record.contextLength,
+        maxOutput: resolved.record.maxOutput,
+        providerKind: resolved.effectiveKind,
+        effort: resolved.effort,
+        instructions,
+        supportsTools: toolsEnabled,
+        fits: true,
+      });
+
+      const currentAssistantMessages = buildContinuationAssistantMessages(
+        freshMessage.parts
+      );
+      const messages = [...baseMessages, ...currentAssistantMessages];
+
+      const seenToolCallIds = new Set<string>();
+      if (Array.isArray(freshMessage.parts)) {
+        for (const part of freshMessage.parts) {
+          if (
+            part &&
+            typeof part === "object" &&
+            (part as { type?: unknown }).type === "tool-call" &&
+            typeof (part as { toolCallId?: unknown }).toolCallId === "string"
+          ) {
+            seenToolCallIds.add((part as { toolCallId: string }).toolCallId);
+          }
+        }
+      }
+
+      const lastUser = [...earlierMessages]
+        .reverse()
+        .find((m) => m.role === "user");
+      const titleUserText = lastUser
+        ? extractTextFromParts(lastUser.parts).trim()
+        : "";
+      const isFirstTurn =
+        !earlierMessages.some((m) => m.role === "assistant") &&
+        !freshConv?.title;
+
+      const initialUiChunks: UIMessageChunk[] = [];
+      for (const answered of answeredForUi) {
+        if (answered.status === "rejected") {
+          initialUiChunks.push({
+            type: "tool-output-error",
+            toolCallId: answered.toolCallId,
+            errorText: answered.errorText || APPROVAL_ERROR_MESSAGES.rejected,
+          });
+        } else if (answered.status === "failed") {
+          initialUiChunks.push({
+            type: "tool-output-available",
+            toolCallId: answered.toolCallId,
+            output: answered.output ?? { error: answered.errorText },
+          });
+        } else {
+          initialUiChunks.push({
+            type: "tool-output-available",
+            toolCallId: answered.toolCallId,
+            output: answered.output ?? null,
+          });
+        }
+      }
+
+      if (controller.signal.aborted) {
+        await prisma.conversationMessage
+          .updateMany({
+            where: { id: message.id, status: "streaming" },
+            data: { status: "stopped", error: null, streamingStartedAt: null },
+          })
+          .catch(() => {});
+        return NextResponse.json({
+          data: { stopped: true, pending: 0 },
+        });
+      }
+
+      const response = startAssistantReply({
+        userId,
+        conversationId: conv.id,
+        assistantMessageId: message.id,
+        resolved,
+        instructions,
+        messages,
+        maxOutputTokens,
+        compactionThreshold,
+        toolsEnabled,
+        controller,
+        isFirstTurn,
+        titleUserText,
+        priorToolSteps: countToolSteps(freshMessage.parts),
+        seenToolCallIds,
+        existing: {
+          parts: Array.isArray(freshMessage.parts) ? freshMessage.parts : [],
+          inputTokens: freshMessage.inputTokens,
+          lastStepInputTokens: freshMessage.lastStepInputTokens,
+          outputTokens: freshMessage.outputTokens,
+          reasoningTokens: freshMessage.reasoningTokens,
+          toolStepLimitReached: freshMessage.toolStepLimitReached,
+          budgetLimitReached: freshMessage.budgetLimitReached,
+          omittedTurns: freshMessage.omittedTurns,
+          truncatedItemIds: freshMessage.truncatedItemIds ?? [],
+        },
+        initialUiChunks,
+      });
+      streamStarted = true;
+      return response;
+    } catch (err) {
+      console.error("[Answer] Failed to continue after approval:", err);
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Failed to continue the reply after approval.";
+      try {
+        await prisma.conversationMessage.updateMany({
+          where: {
+            id: message.id,
+            status: { in: ["awaiting_approval", "streaming"] },
+          },
+          data: { status: "error", error: msg, streamingStartedAt: null },
+        });
+      } catch {
+        /* ignore */
+      }
+      return NextResponse.json({ error: msg }, { status: 500 });
+    }
+  } catch (err) {
+    if (err instanceof ConversationDeletedError) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+    if (err instanceof AnswerConflictError) {
+      return NextResponse.json({ error: err.message }, { status: 409 });
+    }
+    console.error("[Answer] Error handling approval:", err);
+    const msg =
+      err instanceof Error ? err.message : "Failed to handle approval";
+    return NextResponse.json({ error: msg }, { status: 500 });
+  } finally {
+    if (!streamStarted) {
+      unregisterActiveGeneration(conv.id, controller);
     }
   }
 }
