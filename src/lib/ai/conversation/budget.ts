@@ -675,6 +675,9 @@ export function buildConversationInstructions(
   return lines.join("\n");
 }
 
+/** Room the instructions must leave for the messages themselves. */
+const MIN_CONVERSATION_TOKENS = 512;
+
 /**
  * True when the assembled instructions leave usable room for the conversation
  * in the model's prompt budget (never relies on negative remaining budget).
@@ -700,7 +703,7 @@ export function checkInstructionsFit(params: {
   const instructionTokens = estimateTokens(params.instructions);
   const remaining = budget.compactionThreshold - instructionTokens;
   return {
-    ok: remaining > 0,
+    ok: remaining >= MIN_CONVERSATION_TOKENS,
     instructionTokens,
     compactionThreshold: budget.compactionThreshold,
     remaining,

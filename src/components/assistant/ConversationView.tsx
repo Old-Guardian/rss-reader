@@ -226,6 +226,18 @@ type PendingConfirmAction =
   | { kind: "edit"; messageId: string; text: string; hasExecutedActions?: boolean }
   | { kind: "regenerate"; messageId: string; hasExecutedActions?: boolean };
 
+/** useChat puts the raw response body in the message; show its `error` text. */
+function chatErrorText(err: Error): string {
+  try {
+    const parsed: unknown = JSON.parse(err.message);
+    const text = (parsed as { error?: unknown } | null)?.error;
+    if (typeof text === "string" && text) return text;
+  } catch {
+    // Not JSON: already readable.
+  }
+  return err.message || "AI request failed";
+}
+
 export function ConversationView({
   conversationId,
   isNew,
@@ -243,6 +255,7 @@ export function ConversationView({
     agents,
     agentsLoaded,
     agentsFetched,
+    refreshAgents,
     customInstructions,
     language,
     newAgentId,
@@ -649,7 +662,7 @@ export function ConversationView({
       ) {
         return;
       }
-      toast.error(err.message || "AI request failed");
+      toast.error(chatErrorText(err));
     },
   });
 
@@ -751,9 +764,11 @@ export function ConversationView({
   );
 
   const selectedNewAgent = useMemo(() => {
-    if (!isNew || !newAgentId) return null;
+    // Right after the first send the server's copy is not loaded yet, so keep
+    // using the picked agent until it is.
+    if ((!isNew && conversationAgent) || !newAgentId) return null;
     return agents.find((agent) => agent.id === newAgentId) ?? null;
-  }, [isNew, newAgentId, agents]);
+  }, [isNew, conversationAgent, newAgentId, agents]);
 
   const effectiveConversationAgent = useMemo<ConversationAgentDTO | null>(() => {
     if (isNew || !conversationAgent) return null;
@@ -773,19 +788,6 @@ export function ConversationView({
     const liveAgent = conversationAgent.id
       ? agents.find((agent) => agent.id === conversationAgent.id) ?? null
       : null;
-    if (conversationAgent.id && !liveAgent && agentsFetched) {
-      return {
-        id: null,
-        name: READING_ASSISTANT_NAME,
-        icon: READING_ASSISTANT_ICON,
-        deleted: true,
-        previousName: conversationAgent.name,
-        prompt: "",
-        tools: [...ALL_TOOL_NAMES],
-        modelId: null,
-        effort: null,
-      };
-    }
     return {
       id: conversationAgent.id,
       name: liveAgent?.name ?? conversationAgent.name,
@@ -797,7 +799,16 @@ export function ConversationView({
       modelId: liveAgent ? liveAgent.modelId : conversationAgent.modelId ?? null,
       effort: liveAgent ? liveAgent.effort : conversationAgent.effort ?? null,
     };
-  }, [isNew, conversationAgent, agents, agentsFetched]);
+  }, [isNew, conversationAgent, agents]);
+
+  // The agent list can be older or newer than this conversation (agents may be
+  // created or deleted elsewhere), so only the server decides it was deleted.
+  const conversationAgentId = conversationAgent?.id ?? null;
+  useEffect(() => {
+    if (isNew || !agentsFetched || !conversationAgentId) return;
+    if (agents.some((agent) => agent.id === conversationAgentId)) return;
+    void refreshContextItems();
+  }, [isNew, agentsFetched, agents, conversationAgentId, refreshContextItems]);
 
   const activeAgentSource = useMemo(() => {
     if (isNew) {
@@ -838,15 +849,13 @@ export function ConversationView({
     });
   }, [activeAgentSource, setActiveAgentDisplay]);
 
-  const effectiveAgentPrompt = isNew
-    ? selectedNewAgent?.prompt ?? ""
-    : effectiveConversationAgent?.prompt ?? "";
+  const effectiveAgentPrompt =
+    (effectiveConversationAgent ?? selectedNewAgent)?.prompt ?? "";
   const effectiveAllowedToolNames = useMemo(() => {
-    const raw = isNew
-      ? selectedNewAgent?.tools ?? ALL_TOOL_NAMES
-      : effectiveConversationAgent?.tools ?? ALL_TOOL_NAMES;
+    const raw =
+      (effectiveConversationAgent ?? selectedNewAgent)?.tools ?? ALL_TOOL_NAMES;
     return [...new Set(raw.filter(isCatalogToolName))];
-  }, [isNew, selectedNewAgent, effectiveConversationAgent]);
+  }, [selectedNewAgent, effectiveConversationAgent]);
 
   const applyPreferredModel = useCallback(
     (
@@ -1364,6 +1373,8 @@ export function ConversationView({
           if (!sendAcceptedRef.current) {
             setMessages((prev) => prev.filter((m) => m.id !== messageId));
             setInput((current) => current || trimmed);
+            // The picked agent may have been deleted elsewhere.
+            if (isNew && newAgentId) void refreshAgents();
             return;
           }
           // After sending completes (or starts), sync contextItems if attachments were sent
@@ -1390,6 +1401,7 @@ export function ConversationView({
       modelsLoaded,
       selectionReady,
       newAgentId,
+      refreshAgents,
       clearError,
       pendingAttachments,
       sendMessage,
@@ -2185,7 +2197,7 @@ export function ConversationView({
             {error && !suppressError && (
               <div className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
                 <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden />
-                <span className="min-w-0 break-words">{error.message}</span>
+                <span className="min-w-0 break-words">{chatErrorText(error)}</span>
               </div>
             )}
             <div ref={scrollEndRef} />

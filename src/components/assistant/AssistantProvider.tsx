@@ -297,7 +297,9 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     setRemovedAutoIds(new Set());
     setNewAgentId(null);
     setActiveAgentDisplay(READING_DISPLAY);
-  }, []);
+    // Pick up agents created, edited or deleted on another device.
+    void refreshAgents();
+  }, [refreshAgents]);
 
   const openConversation = useCallback((id: string) => {
     setActiveConversationId(id);
@@ -309,7 +311,8 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     setActiveAgentDisplay(READING_DISPLAY);
     setView("chat");
     setOpen(true);
-  }, [setOpen]);
+    void refreshAgents();
+  }, [setOpen, refreshAgents]);
 
   const openWithCurrentArticle = useCallback(
     (article?: CurrentArticleInfo) => {
