@@ -32,6 +32,7 @@ import {
   type ChatModelsData,
   type ContextItemDTO,
   type ConversationActivityDTO,
+  type ConversationApprovalDTO,
   type ConversationCompactionDTO,
   type ConversationDetailDTO,
   type ConversationMessageDTO,
@@ -46,6 +47,10 @@ const SERVER_POLL_MS = 2500;
 
 function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
   const parts: AssistantUIMessage["parts"] = [];
+  const approvals = m.approvals ?? [];
+  const approvalsByCallId = new Map(
+    approvals.map((a) => [a.toolCallId, a])
+  );
   if (Array.isArray(m.parts)) {
     // Index tool results so tool calls render with their matched result (or
     // as interrupted if the reply stopped/failed before the tool returned).
@@ -76,6 +81,7 @@ function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
         typeof p.toolName === "string"
       ) {
         const result = resultsByCallId.get(p.toolCallId);
+        const approval = approvalsByCallId.get(p.toolCallId);
         if (result) {
           if (result.isError === true) {
             parts.push({
@@ -99,6 +105,56 @@ function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
               output: result.output ?? null,
             });
           }
+        } else if (
+          approval &&
+          (approval.status === "pending" || approval.status === "executing")
+        ) {
+          if (approval.auto) {
+            parts.push({
+              type: "dynamic-tool",
+              toolName: p.toolName,
+              toolCallId: p.toolCallId,
+              state: "input-available",
+              input: p.input ?? {},
+            });
+          } else {
+            parts.push({
+              type: "dynamic-tool",
+              toolName: p.toolName,
+              toolCallId: p.toolCallId,
+              state: "approval-requested",
+              input: p.input ?? {},
+              approval: { id: approval.id },
+            } as AssistantUIMessage["parts"][number]);
+          }
+        } else if (
+          (m.status === "streaming" || m.status === "awaiting_approval") &&
+          [
+            "fetch_url",
+            "tag_articles",
+            "bookmark_articles",
+            "mark_articles_read",
+            "subscribe_feed",
+            "create_alert_rule",
+          ].includes(p.toolName)
+        ) {
+          // Live approval request arrived before the durable row was saved
+          // (or the GET raced the finish transaction): show as preparing.
+          parts.push({
+            type: "dynamic-tool",
+            toolName: p.toolName,
+            toolCallId: p.toolCallId,
+            state: "approval-requested",
+            input: p.input ?? {},
+          } as AssistantUIMessage["parts"][number]);
+        } else if (m.status === "streaming") {
+          parts.push({
+            type: "dynamic-tool",
+            toolName: p.toolName,
+            toolCallId: p.toolCallId,
+            state: "input-available",
+            input: p.input ?? {},
+          });
         } else {
           parts.push({
             type: "dynamic-tool",
@@ -135,6 +191,8 @@ function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
       budgetLimitReached: Boolean(m.budgetLimitReached),
       status: m.status,
       error: m.error,
+      approvals,
+      hasExecutedActions: Boolean(m.hasExecutedActions),
     },
   };
 }
@@ -155,8 +213,8 @@ function cloneMessages(messages: AssistantUIMessage[]): AssistantUIMessage[] {
 }
 
 type PendingConfirmAction =
-  | { kind: "edit"; messageId: string; text: string }
-  | { kind: "regenerate"; messageId: string };
+  | { kind: "edit"; messageId: string; text: string; hasExecutedActions?: boolean }
+  | { kind: "regenerate"; messageId: string; hasExecutedActions?: boolean };
 
 export function ConversationView({
   conversationId,
@@ -211,6 +269,10 @@ export function ConversationView({
   const [confirmAction, setConfirmAction] = useState<PendingConfirmAction | null>(
     null
   );
+  const [answeringApprovalId, setAnsweringApprovalId] = useState<string | null>(
+    null
+  );
+  const answeringRef = useRef(false);
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
   const mentionMenuOpenRef = useRef(false);
@@ -241,7 +303,9 @@ export function ConversationView({
   const sendAcceptedRef = useRef(false);
   const cancelledResponseRef = useRef(false);
   const lostResponseAdoptedRef = useRef(false);
-  const requestKindRef = useRef<"send" | "edit" | "regenerate">("send");
+  const streamMismatchRef = useRef(false);
+  const answerFailureMessageRef = useRef<string | null>(null);
+  const requestKindRef = useRef<"send" | "edit" | "regenerate" | "answer">("send");
   const requestMetaRef = useRef<{ messageId: string; text: string } | null>(null);
 
   const finishEdit = useCallback(() => {
@@ -351,6 +415,17 @@ export function ConversationView({
       new DefaultChatTransport<AssistantUIMessage>({
         api: "/api/chat",
         fetch: async (url, init) => {
+          let requestAction: unknown;
+          try {
+            const parsed =
+              typeof init?.body === "string" ? JSON.parse(init.body) : null;
+            requestAction =
+              parsed && typeof parsed === "object"
+                ? (parsed as { action?: unknown }).action
+                : undefined;
+          } catch {
+            requestAction = undefined;
+          }
           let res: Response;
           try {
             res = await fetch(url, init);
@@ -361,6 +436,24 @@ export function ConversationView({
             throw err;
           }
           if (res.ok) {
+            const contentType = res.headers.get("content-type") ?? "";
+            if (
+              requestAction === "answer" &&
+              contentType.includes("application/json") &&
+              !contentType.includes("text/event-stream")
+            ) {
+              // Another tab may have answered so this answer did not resume
+              // generation; reload server state instead of parsing JSON as a
+              // UI message stream.
+              streamMismatchRef.current = true;
+              setSuppressError(true);
+              try {
+                await res.body?.cancel();
+              } catch {
+                /* ignore */
+              }
+              throw new Error("answer_stream_mismatch");
+            }
             acceptSend();
             return res;
           }
@@ -371,6 +464,11 @@ export function ConversationView({
               if (json.code === "compaction_cancelled") {
                 cancelledResponseRef.current = true;
                 setSuppressError(true);
+              }
+              if (requestAction === "answer") {
+                answerFailureMessageRef.current = json.error;
+                setSuppressError(true);
+                throw new Error(json.error);
               }
               return res;
             }
@@ -398,6 +496,30 @@ export function ConversationView({
                 (id): id is string => typeof id === "string"
               )
             : [];
+
+          if (action === "answer") {
+            const targetId =
+              typeof body?.messageId === "string" && body.messageId
+                ? body.messageId
+                : "";
+            const approvalId =
+              typeof body?.approvalId === "string" && body.approvalId
+                ? body.approvalId
+                : "";
+            const decision =
+              typeof body?.decision === "string" && body.decision
+                ? body.decision
+                : "";
+            return {
+              body: {
+                conversationId,
+                action: "answer",
+                messageId: targetId,
+                approvalId,
+                decision,
+              },
+            };
+          }
 
           if (action === "edit") {
             const targetId =
@@ -487,7 +609,14 @@ export function ConversationView({
       void loadConversation(false);
     },
     onError: (err) => {
-      if (cancelledResponseRef.current || lostResponseAdoptedRef.current) return;
+      if (
+        cancelledResponseRef.current ||
+        lostResponseAdoptedRef.current ||
+        streamMismatchRef.current ||
+        answerFailureMessageRef.current
+      ) {
+        return;
+      }
       toast.error(err.message || "AI request failed");
     },
   });
@@ -724,6 +853,50 @@ export function ConversationView({
     return new Set(latestAssistant?.metadata?.truncatedItemIds ?? []);
   }, [messages]);
 
+  const pendingApprovalCount = useMemo(
+    () =>
+      messages.reduce(
+        (count, m) =>
+          count +
+          (m.metadata?.approvals ?? []).filter((a) => a.status === "pending")
+            .length,
+        0
+      ),
+    [messages]
+  );
+
+  const hasWaitingApproval = useMemo(
+    () =>
+      pendingApprovalCount > 0 ||
+      messages.some((m) => m.metadata?.status === "awaiting_approval"),
+    [messages, pendingApprovalCount]
+  );
+
+  // Refresh sidebar/article lists after an action succeeds (including
+  // approvals answered from another tab and actions run under an allowance).
+  const doneApprovalKey = useMemo(
+    () =>
+      messages
+        .map((m) =>
+          (m.metadata?.approvals ?? [])
+            .filter((a) => a.status === "done")
+            .map((a) => a.id)
+            .join(",")
+        )
+        .join("|"),
+    [messages]
+  );
+  const prevDoneApprovalKeyRef = useRef("");
+  useEffect(() => {
+    if (!doneApprovalKey) {
+      prevDoneApprovalKeyRef.current = "";
+      return;
+    }
+    if (prevDoneApprovalKeyRef.current === doneApprovalKey) return;
+    prevDoneApprovalKeyRef.current = doneApprovalKey;
+    window.dispatchEvent(new Event("feed:read-changed"));
+  }, [doneApprovalKey]);
+
   const budgetMessages = useMemo<BudgetMessage[]>(() => {
     let nextSeq = 1;
     return messages.map((m) => {
@@ -798,13 +971,21 @@ export function ConversationView({
   ]);
 
   const canCompact = useMemo(() => {
-    if (!selectedModel || editingMessageId !== null) return false;
+    if (!selectedModel || editingMessageId !== null || hasWaitingApproval) {
+      return false;
+    }
     return planCompactionRange({
       messages: budgetMessages,
       effectiveCompaction: compaction,
       contextLength: selectedModel.contextLength,
     }).canCompact;
-  }, [selectedModel, editingMessageId, budgetMessages, compaction]);
+  }, [
+    selectedModel,
+    editingMessageId,
+    hasWaitingApproval,
+    budgetMessages,
+    compaction,
+  ]);
 
   const composerChips = useMemo<ComposerChip[]>(() => {
     if (editingMessageId) {
@@ -959,6 +1140,8 @@ export function ConversationView({
       sendAcceptedRef.current = false;
       cancelledResponseRef.current = false;
       lostResponseAdoptedRef.current = false;
+      streamMismatchRef.current = false;
+      answerFailureMessageRef.current = null;
       requestKindRef.current = "send";
       requestMetaRef.current = { messageId, text: trimmed };
 
@@ -1020,6 +1203,8 @@ export function ConversationView({
       sendAcceptedRef.current = false;
       cancelledResponseRef.current = false;
       lostResponseAdoptedRef.current = false;
+      streamMismatchRef.current = false;
+      answerFailureMessageRef.current = null;
       requestKindRef.current = "edit";
       requestMetaRef.current = { messageId: targetId, text: trimmed };
 
@@ -1079,6 +1264,8 @@ export function ConversationView({
       sendAcceptedRef.current = false;
       cancelledResponseRef.current = false;
       lostResponseAdoptedRef.current = false;
+      streamMismatchRef.current = false;
+      answerFailureMessageRef.current = null;
       requestKindRef.current = "regenerate";
       requestMetaRef.current = { messageId: targetMessage.id, text: "" };
 
@@ -1119,7 +1306,7 @@ export function ConversationView({
   );
 
   const handleCompactNow = useCallback(async () => {
-    if (isBusy || editingMessageId !== null || !canCompact) return;
+    if (isBusy || editingMessageId !== null || hasWaitingApproval || !canCompact) return;
     setManualCompacting(true);
     let keepPolling = false;
     try {
@@ -1181,12 +1368,177 @@ export function ConversationView({
   }, [
     isBusy,
     editingMessageId,
+    hasWaitingApproval,
     canCompact,
     conversationId,
     selectedModelId,
     selectedEffort,
     loadConversation,
   ]);
+
+  const handleAnswerApproval = useCallback(
+    async (
+      message: AssistantUIMessage,
+      approval: ConversationApprovalDTO,
+      decision: "approve" | "reject" | "allow"
+    ) => {
+      if (answeringRef.current || isBusy) return;
+      const targetMessage = messagesRef.current.find(
+        (m) => m.id === message.id
+      );
+      if (!targetMessage) return;
+      const pending = (targetMessage.metadata?.approvals ?? []).filter(
+        (a) => a.status === "pending"
+      );
+      if (!pending.some((a) => a.id === approval.id)) return;
+
+      const affectedIds =
+        decision === "allow"
+          ? pending
+              .filter((a) => a.toolName === approval.toolName)
+              .map((a) => a.id)
+          : [approval.id];
+      const remaining = pending.filter((a) => !affectedIds.includes(a.id));
+      const expectStream = remaining.length === 0;
+
+      answeringRef.current = true;
+      setAnsweringApprovalId(approval.id);
+      clearError();
+      setSuppressError(false);
+      cancelledResponseRef.current = false;
+      streamMismatchRef.current = false;
+      answerFailureMessageRef.current = null;
+
+      const snapshot = cloneMessages(messagesRef.current);
+      const markLocal = (status: ConversationApprovalDTO["status"]) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id !== message.id || !m.metadata
+              ? m
+              : {
+                  ...m,
+                  metadata: {
+                    ...m.metadata,
+                    approvals: (m.metadata.approvals ?? []).map((a) =>
+                      affectedIds.includes(a.id)
+                        ? {
+                            ...a,
+                            status,
+                            answeredAt:
+                              status === "executing"
+                                ? new Date().toISOString()
+                                : a.answeredAt,
+                          }
+                        : a
+                    ),
+                  },
+                }
+          )
+        );
+      };
+
+      try {
+        if (expectStream) {
+          const optimistic: AssistantUIMessage = {
+            ...cloneMessages([targetMessage])[0],
+            metadata: {
+              ...(targetMessage.metadata ?? {}),
+              status: "streaming",
+              approvals: (targetMessage.metadata?.approvals ?? []).map((a) =>
+                affectedIds.includes(a.id)
+                  ? {
+                      ...a,
+                      status: "executing" as const,
+                      answeredAt: new Date().toISOString(),
+                    }
+                  : a
+              ),
+            },
+          };
+          requestKindRef.current = "answer";
+          sendAcceptedRef.current = false;
+          lostResponseAdoptedRef.current = false;
+          setMessages((prev) => prev.filter((m) => m.id !== message.id));
+          try {
+            await sendMessage(optimistic, {
+              body: {
+                action: "answer",
+                messageId: message.id,
+                approvalId: approval.id,
+                decision,
+              },
+            });
+          } catch {
+            // Failure/mismatch is handled below via the refs.
+          }
+          if (!sendAcceptedRef.current) {
+            if (answerFailureMessageRef.current) {
+              toast.error(answerFailureMessageRef.current);
+            }
+            setMessages(snapshot);
+            await loadConversation(false);
+            clearError();
+          } else {
+            await loadConversation(false);
+          }
+        } else {
+          markLocal("executing");
+          try {
+            const res = await fetch("/api/chat", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                conversationId,
+                action: "answer",
+                messageId: message.id,
+                approvalId: approval.id,
+                decision,
+              }),
+            });
+            const contentType = res.headers.get("content-type") ?? "";
+            if (res.ok && contentType.includes("application/json")) {
+              await res.json().catch(() => null);
+              await loadConversation(false);
+            } else if (res.ok) {
+              // Another tab made this the last pending answer, so the server
+              // started streaming instead of returning JSON.
+              streamMismatchRef.current = true;
+              try {
+                await res.body?.cancel();
+              } catch {
+                /* ignore */
+              }
+              await loadConversation(false);
+            } else {
+              const json = await res.json().catch(() => null);
+              const msg =
+                json && typeof json.error === "string"
+                  ? json.error
+                  : "Failed to answer approval request";
+              toast.error(msg);
+              setMessages(snapshot);
+              await loadConversation(false);
+            }
+          } catch {
+            toast.error("Failed to answer approval request");
+            setMessages(snapshot);
+            await loadConversation(false);
+          }
+        }
+      } finally {
+        answeringRef.current = false;
+        setAnsweringApprovalId(null);
+      }
+    },
+    [
+      conversationId,
+      isBusy,
+      clearError,
+      setMessages,
+      sendMessage,
+      loadConversation,
+    ]
+  );
 
   const startEdit = useCallback(
     (targetMessage: AssistantUIMessage) => {
@@ -1260,7 +1612,7 @@ export function ConversationView({
     [messages, handleEditSubmit, executeRegenerate]
   );
 
-  // Ask first when later turns would be discarded, at the moment that does it.
+  // Ask first when later turns or executed actions would be discarded.
   const requestAction = useCallback(
     (action: PendingConfirmAction) => {
       if (isBusy) return;
@@ -1268,8 +1620,20 @@ export function ConversationView({
       const hasLaterTurn =
         targetIndex !== -1 &&
         messages.slice(targetIndex + 1).some((m) => m.role === "user");
-      if (hasLaterTurn) setConfirmAction(action);
-      else runAction(action);
+      const discarded =
+        targetIndex === -1
+          ? []
+          : action.kind === "regenerate"
+            ? messages.slice(targetIndex)
+            : messages.slice(targetIndex + 1);
+      const discardedHasExecutedActions = discarded.some(
+        (m) => m.metadata?.hasExecutedActions
+      );
+      if (hasLaterTurn || discardedHasExecutedActions) {
+        setConfirmAction({ ...action, hasExecutedActions: discardedHasExecutedActions });
+      } else {
+        runAction(action);
+      }
     },
     [isBusy, messages, runAction]
   );
@@ -1480,6 +1844,16 @@ export function ConversationView({
                             })
                         : undefined
                     }
+                    onAnswerApproval={
+                      msg.role === "assistant"
+                        ? (approval, decision) =>
+                            void handleAnswerApproval(msg, approval, decision)
+                        : undefined
+                    }
+                    approvalDisabled={
+                      isBusy || answeringApprovalId !== null
+                    }
+                    answeringApprovalId={answeringApprovalId}
                   />
                   {compaction && compaction.throughMessageId === msg.id && (
                     <CompactionDivider compaction={compaction} />
@@ -1562,6 +1936,12 @@ export function ConversationView({
           </button>
         )}
 
+        {pendingApprovalCount > 0 && (
+          <p className="mb-2 rounded-md bg-amber-500/10 px-2.5 py-1 text-[11px] leading-snug text-amber-700 dark:text-amber-400">
+            Sending a message will reject the pending approval requests.
+          </p>
+        )}
+
         <Composer
           value={input}
           onValueChange={setInput}
@@ -1611,6 +1991,7 @@ export function ConversationView({
                     canCompact={canCompact}
                     isBusy={isBusy}
                     isEditing={isEditing}
+                    waitingForApproval={hasWaitingApproval}
                     compacting={isCompacting}
                     open={popoverOpen}
                     onOpenChange={handlePopoverOpenChange}
@@ -1646,9 +2027,12 @@ export function ConversationView({
             : "Regenerate this reply?"
         }
         description={
-          confirmAction?.kind === "edit"
+          (confirmAction?.kind === "edit"
             ? "Saving this edit will permanently remove all later messages and their attached articles from this conversation."
-            : "Regenerating this reply will permanently remove all later messages and their attached articles from this conversation."
+            : "Regenerating this reply will permanently remove this reply and any later messages and their attached articles from this conversation.") +
+          (confirmAction?.hasExecutedActions
+            ? " Actions already performed on your library will stay."
+            : "")
         }
         confirmLabel={confirmAction?.kind === "edit" ? "Save and resend" : "Regenerate"}
         variant="danger"

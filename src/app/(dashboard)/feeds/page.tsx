@@ -139,6 +139,23 @@ function FeedsContent() {
     setReloadKey((k) => k + 1);
   }, []);
 
+  // Refresh the visible article list when library state changes elsewhere
+  // (for example an assistant action or approval executed in the sidebar).
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onLibraryChanged = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        setReloadKey((k) => k + 1);
+      }, 700);
+    };
+    window.addEventListener("feed:read-changed", onLibraryChanged);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener("feed:read-changed", onLibraryChanged);
+    };
+  }, []);
+
   const fetchArticles = useCallback(
     async (p: number, q: string, filter: "" | "today" | "unread" = "") => {
       const reqId = ++requestIdRef.current;

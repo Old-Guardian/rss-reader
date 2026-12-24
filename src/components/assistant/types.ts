@@ -39,6 +39,20 @@ export interface ConversationSummaryDTO {
   referencesArticle: boolean;
 }
 
+export interface ConversationApprovalDTO {
+  id: string;
+  messageId: string;
+  toolCallId: string;
+  toolName: string;
+  preview: unknown;
+  order: number;
+  status: "pending" | "executing" | "done" | "failed" | "rejected" | "unknown";
+  error: string | null;
+  createdAt: string;
+  answeredAt: string | null;
+  auto: boolean;
+}
+
 export interface AssistantMessageMetadata {
   estimatedTokens?: number;
   seq?: number;
@@ -54,8 +68,10 @@ export interface AssistantMessageMetadata {
   reasoningTokens?: number | null;
   toolStepLimitReached?: boolean;
   budgetLimitReached?: boolean;
-  status?: "streaming" | "complete" | "stopped" | "error";
+  status?: "streaming" | "awaiting_approval" | "complete" | "stopped" | "error";
   error?: string | null;
+  approvals?: ConversationApprovalDTO[];
+  hasExecutedActions?: boolean;
 }
 
 export type AssistantUIMessage = UIMessage<AssistantMessageMetadata>;
@@ -66,7 +82,7 @@ export interface ConversationMessageDTO {
   role: "user" | "assistant";
   parts: Array<Record<string, unknown>>;
   estimatedTokens?: number;
-  status: "streaming" | "complete" | "stopped" | "error";
+  status: "streaming" | "awaiting_approval" | "complete" | "stopped" | "error";
   error: string | null;
   modelId: string | null;
   modelLabel: string | null;
@@ -80,6 +96,8 @@ export interface ConversationMessageDTO {
   toolStepLimitReached?: boolean;
   budgetLimitReached?: boolean;
   createdAt: string;
+  approvals?: ConversationApprovalDTO[];
+  hasExecutedActions?: boolean;
 }
 
 export interface ConversationCompactionDTO {

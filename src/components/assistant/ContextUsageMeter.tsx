@@ -48,6 +48,7 @@ export function ContextUsageMeter({
   canCompact,
   isBusy,
   isEditing,
+  waitingForApproval = false,
   compacting,
   open,
   onOpenChange,
@@ -57,6 +58,7 @@ export function ContextUsageMeter({
   canCompact: boolean;
   isBusy: boolean;
   isEditing: boolean;
+  waitingForApproval?: boolean;
   compacting: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -74,7 +76,8 @@ export function ContextUsageMeter({
         ? "bg-amber-500"
         : "bg-primary";
 
-  const compactDisabled = isBusy || isEditing || !canCompact;
+  const compactDisabled =
+    isBusy || isEditing || waitingForApproval || !canCompact;
 
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
@@ -245,7 +248,9 @@ export function ContextUsageMeter({
           </Button>
           {!compacting && !isBusy && !isEditing && !canCompact && (
             <p className="text-center text-[10.5px] text-muted-foreground">
-              Not enough earlier messages to compact.
+              {waitingForApproval
+                ? "Answer pending approvals to compact."
+                : "Not enough earlier messages to compact."}
             </p>
           )}
         </div>
