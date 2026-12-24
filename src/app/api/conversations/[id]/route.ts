@@ -15,6 +15,7 @@ import {
 } from "@/lib/ai/conversation/budget";
 import { getToolDefinition } from "@/lib/ai/tools/registry";
 import { recoverConversation } from "@/lib/ai/conversation/recovery";
+import { agentDisplay, loadConversationAgent } from "@/lib/ai/agents";
 
 const renameSchema = z.object({
   title: z.string().trim().min(1, "Title is required").max(120),
@@ -49,6 +50,8 @@ export async function GET(
       select: {
         id: true,
         title: true,
+        agentId: true,
+        agentName: true,
         createdAt: true,
         lastMessageAt: true,
         contextItems: {
@@ -123,6 +126,12 @@ export async function GET(
     if (!conv) {
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
     }
+
+    const effectiveAgent = await loadConversationAgent({
+      userId: session.user.id,
+      agentId: conv.agentId,
+      agentName: conv.agentName,
+    });
 
     // Lazily backfill estimatedTokens for legacy context items without loading
     // item contents on normal polls.
@@ -225,6 +234,7 @@ export async function GET(
       data: {
         id: conv.id,
         title: conv.title,
+        agent: agentDisplay(effectiveAgent),
         createdAt: conv.createdAt,
         lastMessageAt: conv.lastMessageAt,
         contextItems: conv.contextItems.map((item) => ({

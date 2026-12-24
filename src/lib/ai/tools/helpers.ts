@@ -114,21 +114,24 @@ export function wrapUntrustedTag(
  * or persisting in the UI — never stack traces or internal details.
  */
 export function safeToolError(err: unknown, fallback = "Tool execution failed."): string {
-  if (err && typeof err === "object") {
-    const msg =
+  let msg = "";
+  if (typeof err === "string") {
+    msg = err;
+  } else if (err && typeof err === "object") {
+    msg =
       err instanceof Error
         ? err.message
         : typeof (err as { message?: unknown }).message === "string"
           ? (err as { message: string }).message
           : "";
-    if (msg) {
-      const oneLine = msg.replace(/\s+/g, " ").trim();
-      // Filter obvious internal errors (Prisma stack/schema dumps, SQL, paths).
-      if (/prisma|SELECT |INSERT |UPDATE |DELETE |ECONNREFUSED|\/home\/|node_modules/i.test(oneLine)) {
-        return fallback;
-      }
-      return oneLine.length > 200 ? `${oneLine.slice(0, 197)}…` : oneLine;
+  }
+  if (msg) {
+    const oneLine = msg.replace(/\s+/g, " ").trim();
+    // Filter obvious internal errors (Prisma stack/schema dumps, SQL, paths).
+    if (/prisma|SELECT |INSERT |UPDATE |DELETE |ECONNREFUSED|\/home\/|node_modules/i.test(oneLine)) {
+      return fallback;
     }
+    return oneLine.length > 200 ? `${oneLine.slice(0, 197)}…` : oneLine;
   }
   return fallback;
 }

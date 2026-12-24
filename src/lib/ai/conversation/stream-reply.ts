@@ -34,7 +34,7 @@ import {
   createStepToolBudget,
   safeToolError,
 } from "@/lib/ai/tools/helpers";
-import { buildToolSet } from "@/lib/ai/tools/registry";
+import { buildToolSet, isKnownTool } from "@/lib/ai/tools/registry";
 import { decideToolCall } from "@/lib/ai/tools/approvals";
 import { createToolContext, type ToolContext } from "@/lib/ai/tools/types";
 import { appendMissingApprovalResults } from "./recovery";
@@ -62,7 +62,12 @@ export interface StartAssistantReplyOptions {
   messages: ModelMessage[];
   maxOutputTokens: number;
   compactionThreshold: number;
+  /** Effective tool use: model supports tools AND the agent has at least one. */
   toolsEnabled: boolean;
+  /** Whether the selected model supports tools at all (for continuation trap). */
+  modelSupportsTools: boolean;
+  /** Effective agent tool allow list (known names only). */
+  allowedToolNames: string[];
   controller: AbortController;
   isFirstTurn: boolean;
   titleUserText: string;
@@ -139,6 +144,24 @@ interface PersistedAccumulator {
   errorMessage: string | null;
 }
 
+function collectToolNamesFromMessages(messages: ModelMessage[]): string[] {
+  const names = new Set<string>();
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (!part || typeof part !== "object") continue;
+      const p = part as Record<string, unknown>;
+      if (
+        (p.type === "tool-call" || p.type === "tool-result") &&
+        typeof p.toolName === "string"
+      ) {
+        names.add(p.toolName);
+      }
+    }
+  }
+  return [...names];
+}
+
 export function startAssistantReply(
   opts: StartAssistantReplyOptions
 ): Response {
@@ -148,18 +171,34 @@ export function startAssistantReply(
     budgetLimitReached: existing?.budgetLimitReached ?? false,
   };
   const stepBudget = createStepToolBudget(opts.compactionThreshold);
+  const allowedToolNames = new Set(opts.allowedToolNames);
   const toolContext: ToolContext = createToolContext({
     userId: opts.userId,
     conversationId: opts.conversationId,
     assistantMessageId: opts.assistantMessageId,
     compactionThreshold: opts.compactionThreshold,
     stepBudget,
+    allowedToolNames,
     priorCallCount: opts.seenToolCallIds.size,
   });
 
-  const tools = opts.toolsEnabled
-    ? buildToolSet(toolContext)
-    : undefined;
+  let tools: ToolSet | undefined;
+  let forceToolChoiceNone = false;
+  if (opts.toolsEnabled) {
+    tools = buildToolSet(toolContext, { allowedNames: allowedToolNames });
+  } else if (opts.modelSupportsTools) {
+    // A continuation can carry tool calls/results from the reply being resumed
+    // even though the agent now has no tools. Keep just the definitions the
+    // history references (Anthropic rejects tool_result without tools) and
+    // forbid any new calls.
+    const needed = collectToolNamesFromMessages(opts.messages).filter(
+      (name) => isKnownTool(name)
+    );
+    if (needed.length > 0) {
+      tools = buildToolSet(toolContext, { allowedNames: new Set(needed) });
+      forceToolChoiceNone = true;
+    }
+  }
 
   const result = streamText({
     model: resolved.model,
@@ -167,6 +206,7 @@ export function startAssistantReply(
     messages: opts.messages,
     maxOutputTokens: opts.maxOutputTokens,
     abortSignal: controller.signal,
+    ...(forceToolChoiceNone ? { toolChoice: "none" as const } : {}),
     ...(tools
       ? {
           tools,
@@ -187,6 +227,7 @@ export function startAssistantReply(
               toolCallId: toolCall.toolCallId,
               input: toolCall.input,
               seenToolCallIds: opts.seenToolCallIds,
+              allowedToolNames,
             });
             toolContext.callDecisions.set(toolCall.toolCallId, decision);
             return decision.kind === "pending"

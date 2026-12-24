@@ -196,6 +196,7 @@ export async function decideToolCall(opts: {
   toolCallId: string;
   input: unknown;
   seenToolCallIds: Set<string>;
+  allowedToolNames: ReadonlySet<string>;
 }): Promise<ToolCallDecision> {
   if (
     !opts.toolCallId ||
@@ -208,6 +209,13 @@ export async function decideToolCall(opts: {
     };
   }
   opts.seenToolCallIds.add(opts.toolCallId);
+
+  if (!opts.allowedToolNames.has(opts.toolName)) {
+    return {
+      kind: "invalid",
+      error: `Tool "${opts.toolName}" is not enabled for this agent.`,
+    };
+  }
 
   const def = getToolDefinition(opts.toolName);
   if (!def) {
@@ -338,6 +346,7 @@ export async function executeApprovedToolCall(opts: {
     assistantMessageId: opts.messageId,
     compactionThreshold: opts.compactionThreshold,
     stepBudget,
+    allowedToolNames: new Set([def.name]),
   });
 
   let output: unknown;
