@@ -6,10 +6,6 @@
 import { prisma } from "@/lib/prisma";
 import { validateFeedUrl } from "@/lib/utils/url-validator";
 import { isKnownUrlForUser } from "@/lib/ai/known-url";
-import {
-  DEFAULT_CONTEXT_LENGTH,
-  COMPACTION_THRESHOLD_RATIO,
-} from "@/lib/ai/conversation/budget";
 import { getToolDefinition } from "./registry";
 import { createStepToolBudget } from "./helpers";
 import {
@@ -311,6 +307,9 @@ export async function executeApprovedToolCall(opts: {
   messageId: string;
   toolName: string;
   input: unknown;
+  compactionThreshold: number;
+  /** Tokens the result may still use before the reply hits its budget. */
+  remainingTokens: number;
 }): Promise<ApprovedToolExecutionResult> {
   const def = getToolDefinition(opts.toolName);
   const fail = (text: string): ApprovedToolExecutionResult => ({
@@ -331,14 +330,13 @@ export async function executeApprovedToolCall(opts: {
   }
   const input = parsed.data;
 
-  const stepBudget = createStepToolBudget(24_000);
+  const stepBudget = createStepToolBudget(0);
+  stepBudget.reset(opts.remainingTokens);
   const ctx = createToolContext({
     userId: opts.userId,
     conversationId: opts.conversationId,
     assistantMessageId: opts.messageId,
-    compactionThreshold: Math.floor(
-      DEFAULT_CONTEXT_LENGTH * COMPACTION_THRESHOLD_RATIO
-    ),
+    compactionThreshold: opts.compactionThreshold,
     stepBudget,
   });
 

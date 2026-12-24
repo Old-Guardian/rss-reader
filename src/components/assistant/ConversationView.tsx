@@ -886,16 +886,16 @@ export function ConversationView({
         .join("|"),
     [messages]
   );
-  const prevDoneApprovalKeyRef = useRef("");
+  // Null until history is loaded: actions done before that are not news.
+  const prevDoneApprovalKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!doneApprovalKey) {
-      prevDoneApprovalKeyRef.current = "";
-      return;
-    }
-    if (prevDoneApprovalKeyRef.current === doneApprovalKey) return;
+    if (!historyReady) return;
+    const previous = prevDoneApprovalKeyRef.current;
     prevDoneApprovalKeyRef.current = doneApprovalKey;
+    if (previous === null || previous === doneApprovalKey) return;
     window.dispatchEvent(new Event("feed:read-changed"));
-  }, [doneApprovalKey]);
+    window.dispatchEvent(new Event("assistant:library-changed"));
+  }, [historyReady, doneApprovalKey]);
 
   const budgetMessages = useMemo<BudgetMessage[]>(() => {
     let nextSeq = 1;

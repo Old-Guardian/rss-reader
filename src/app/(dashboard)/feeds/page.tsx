@@ -139,8 +139,9 @@ function FeedsContent() {
     setReloadKey((k) => k + 1);
   }, []);
 
-  // Refresh the visible article list when library state changes elsewhere
-  // (for example an assistant action or approval executed in the sidebar).
+  // Refresh the visible article list after an assistant action. Not on
+  // "feed:read-changed": opening an article fires that, and a reload then would
+  // drop the article just read out of the Unread view.
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null;
     const onLibraryChanged = () => {
@@ -149,10 +150,10 @@ function FeedsContent() {
         setReloadKey((k) => k + 1);
       }, 700);
     };
-    window.addEventListener("feed:read-changed", onLibraryChanged);
+    window.addEventListener("assistant:library-changed", onLibraryChanged);
     return () => {
       if (timer) clearTimeout(timer);
-      window.removeEventListener("feed:read-changed", onLibraryChanged);
+      window.removeEventListener("assistant:library-changed", onLibraryChanged);
     };
   }, []);
 

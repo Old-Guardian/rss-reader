@@ -70,16 +70,6 @@ export async function POST(
 
   await recoverConversation(conv.id);
 
-  const waitingCount = await prisma.conversationMessage.count({
-    where: { conversationId: conv.id, status: "awaiting_approval" },
-  });
-  if (waitingCount > 0) {
-    return NextResponse.json(
-      { error: "Cannot compact while a reply is waiting for approval." },
-      { status: 409 }
-    );
-  }
-
   // Share the same active registration as chat generation so sends and
   // compactions cannot overlap and stop can cancel manual compaction.
   const controller = registerActiveGeneration(conv.id, {
@@ -119,6 +109,13 @@ export async function POST(
         },
       }),
     ]);
+
+    if (messages.some((m) => m.status === "awaiting_approval")) {
+      return NextResponse.json(
+        { error: "Cannot compact while a reply is waiting for approval." },
+        { status: 409 }
+      );
+    }
 
     let resolved;
     try {

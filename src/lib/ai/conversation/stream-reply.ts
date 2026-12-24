@@ -154,6 +154,7 @@ export function startAssistantReply(
     assistantMessageId: opts.assistantMessageId,
     compactionThreshold: opts.compactionThreshold,
     stepBudget,
+    priorCallCount: opts.seenToolCallIds.size,
   });
 
   const tools = opts.toolsEnabled
@@ -609,7 +610,7 @@ async function consumeAndPersist(opts: {
         )
       : [];
 
-  if (acc.parts.length > 0) {
+  if (opts.toolContext.autoActionPromises.size > 0) {
     try {
       const rows = await prisma.conversationToolApproval.findMany({
         where: {
@@ -620,6 +621,7 @@ async function consumeAndPersist(opts: {
           toolCallId: true,
           toolName: true,
           status: true,
+          input: true,
           result: true,
           error: true,
         },

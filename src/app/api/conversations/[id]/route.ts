@@ -13,6 +13,7 @@ import {
   selectEffectiveCompaction,
   summarizeToolOutputForClient,
 } from "@/lib/ai/conversation/budget";
+import { getToolDefinition } from "@/lib/ai/tools/registry";
 import { recoverConversation } from "@/lib/ai/conversation/recovery";
 
 const renameSchema = z.object({
@@ -189,7 +190,9 @@ export async function GET(
         auto: a.answeredAt === null && a.status !== "pending",
       }));
       const hasExecutedActions = toolApprovals.some(
-        (a) => a.status === "done" || a.status === "unknown"
+        (a) =>
+          (a.status === "done" || a.status === "unknown") &&
+          getToolDefinition(a.toolName)?.kind === "action"
       );
       if (!Array.isArray(restMsg.parts)) {
         return { ...restMsg, approvals, hasExecutedActions };

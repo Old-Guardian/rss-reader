@@ -18,7 +18,9 @@ import {
   type PendingChatRequest,
 } from "@/lib/ai/conversation/active";
 import {
+  computeContextBudget,
   countToolSteps,
+  estimateMessageTokens,
   estimateNextRequestTokens,
   estimateTokens,
   planCompactionRange,
@@ -35,6 +37,7 @@ import {
   type ContextItemInput,
   type HistoryMessageInput,
 } from "@/lib/ai/conversation/prompt";
+import type { EffortLevel } from "@/lib/ai/effort";
 import { startAssistantReply } from "@/lib/ai/conversation/stream-reply";
 import {
   APPROVAL_ERROR_MESSAGES,
@@ -1019,6 +1022,35 @@ type AnsweredRowForUi = {
   errorText: string | null;
 };
 
+/** What a tool result may still use, as `prepareStep` works it out in the loop. */
+async function answerToolBudget(
+  message: { id: string; lastStepInputTokens: number | null },
+  model: ResolvedTaskModel | null
+): Promise<{ compactionThreshold: number; remainingTokens: number }> {
+  const { compactionThreshold } = computeContextBudget({
+    contextLength: model?.record.contextLength ?? null,
+    maxOutput: model?.record.maxOutput ?? null,
+    providerKind: model?.effectiveKind ?? "openai-compatible",
+    effort: model?.effort ?? null,
+  });
+  // Read again each time: earlier answers of this step have added results.
+  const fresh = await prisma.conversationMessage.findUnique({
+    where: { id: message.id },
+    select: { parts: true },
+  });
+  const parts = Array.isArray(fresh?.parts) ? fresh.parts : [];
+  const lastStep = countToolSteps(parts) - 1;
+  const sinceLastRequest =
+    message.lastStepInputTokens === null
+      ? parts
+      : parts.filter(
+          (p) => (p as { stepIndex?: unknown } | null)?.stepIndex === lastStep
+        );
+  const used =
+    (message.lastStepInputTokens ?? 0) + estimateMessageTokens(sinceLastRequest);
+  return { compactionThreshold, remainingTokens: compactionThreshold - used };
+}
+
 async function handleAnswer(
   body: z.infer<typeof answerRequestSchema>,
   userId: string
@@ -1313,6 +1345,17 @@ async function handleAnswer(
         throw err;
       }
 
+      // Fetched text must fit the reply's own model. Resolving can fail when the
+      // reply does not resume yet; the default budget is then good enough.
+      const answerModel =
+        resolved ??
+        (message.modelId
+          ? await resolveChatModel(userId, {
+              modelId: message.modelId,
+              effort: (message.effort as EffortLevel | null) ?? undefined,
+            }).catch(() => null)
+          : null);
+
       const claimedRows: LoadedApprovalRow[] = await prisma.conversationToolApproval.findMany({
         where: { id: { in: affectedIds } },
         orderBy: { order: "asc" },
@@ -1353,6 +1396,7 @@ async function handleAnswer(
             messageId: message.id,
             toolName: claimed.toolName,
             input: claimed.input,
+            ...(await answerToolBudget(message, answerModel)),
           });
         } catch (err) {
           const msg =
@@ -1402,7 +1446,7 @@ async function handleAnswer(
         } catch (err) {
           console.error("[Answer] Failed to save executed action:", err);
           executionError =
-            err instanceof Error ? err.message : "Failed to save action result.";
+            "The action ran, but its result could not be saved. Check whether it took effect.";
           const unstartedIds = claimedRows.slice(i + 1).map((r) => r.id);
           if (unstartedIds.length > 0) {
             await prisma.conversationToolApproval
@@ -1625,7 +1669,8 @@ async function handleAnswer(
         effort: resolved.effort,
         instructions,
         supportsTools: toolsEnabled,
-        fits: true,
+        // Turns were left out when this reply started: they still do not fit.
+        fits: freshMessage.omittedTurns === 0,
       });
 
       const currentAssistantMessages = buildContinuationAssistantMessages(

@@ -9,6 +9,7 @@ import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { isGenerationActive } from "./active";
 import {
+  countToolSteps,
   isStoredToolCallPart,
   isStoredToolResultPart,
   type StoredMessagePart,
@@ -32,6 +33,7 @@ export interface ApprovalResultRowLike {
   toolCallId: string;
   toolName: string;
   status: string;
+  input?: unknown;
   result?: unknown;
   error?: string | null;
 }
@@ -117,8 +119,9 @@ export function buildRejectionResultPart(
 }
 
 /**
- * Return `parts` with any missing tool results for rows whose tool-call part
- * exists filled in from the durable approval/action records.
+ * Return `parts` with missing tool results filled in from the durable
+ * approval/action records. Parts are only saved when a reply ends, so a crash
+ * can lose the call itself too: an executed action then gets both back.
  */
 export function appendMissingApprovalResults(
   parts: unknown,
@@ -130,8 +133,20 @@ export function appendMissingApprovalResults(
   for (const part of next) {
     if (isStoredToolCallPart(part)) callIds.add(part.toolCallId);
   }
+  const lostCallStep = countToolSteps(next);
   for (const row of rows) {
-    if (!callIds.has(row.toolCallId)) continue;
+    if (!callIds.has(row.toolCallId)) {
+      if (!["done", "failed", "unknown"].includes(row.status)) continue;
+      next.push({
+        type: "tool-call",
+        toolCallId: row.toolCallId,
+        toolName: row.toolName,
+        input: row.input ?? {},
+        stepIndex: lostCallStep,
+      });
+      callIds.add(row.toolCallId);
+      changed = true;
+    }
     if (hasResultPart(next, row.toolCallId)) continue;
     if (
       !["done", "failed", "rejected", "unknown"].includes(row.status)
@@ -151,6 +166,7 @@ interface RecoveryRow {
   toolCallId: string;
   toolName: string;
   status: string;
+  input: unknown;
   result: unknown;
   error: string | null;
 }
@@ -165,6 +181,13 @@ export async function recoverConversation(conversationId: string): Promise<void>
     select: {
       id: true,
       messages: {
+        // Only these can have been interrupted; polls call this often.
+        where: {
+          OR: [
+            { status: { in: ["streaming", "awaiting_approval"] } },
+            { toolApprovals: { some: { status: "executing" } } },
+          ],
+        },
         orderBy: { seq: "asc" },
         select: {
           id: true,
@@ -180,6 +203,7 @@ export async function recoverConversation(conversationId: string): Promise<void>
               toolCallId: true,
               toolName: true,
               status: true,
+              input: true,
               result: true,
               error: true,
             },

@@ -279,7 +279,7 @@ const createAlertRuleDef: ToolDefinition = {
   name: "create_alert_rule",
   kind: "action",
   description:
-    "Create a notification-only alert rule that sends an alert when new articles match all/any of the keywords. It cannot mark read, bookmark or tag articles. Always requires user approval.",
+    "Create a notification-only alert rule that sends an alert when new articles match any of the keywords. It cannot mark read, bookmark or tag articles. Always requires user approval.",
   inputSchema: createAlertRuleSchema,
   create: (ctx) =>
     tool({

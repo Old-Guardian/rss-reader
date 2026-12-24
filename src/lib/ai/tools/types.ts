@@ -69,6 +69,8 @@ export function createToolContext(opts: {
   assistantMessageId: string;
   compactionThreshold: number;
   stepBudget: StepToolBudget;
+  /** Calls this reply already has, so rows keep the order of the calls. */
+  priorCallCount?: number;
 }): ToolContext {
   return {
     userId: opts.userId,
@@ -80,6 +82,6 @@ export function createToolContext(opts: {
     fetchedUrlCache: new Map<string, FetchedUrlPage>(),
     callDecisions: new Map<string, ToolCallDecision>(),
     autoActionPromises: new Map<string, Promise<unknown>>(),
-    nextApprovalOrder: 0,
+    nextApprovalOrder: opts.priorCallCount ?? 0,
   };
 }

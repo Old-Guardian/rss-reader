@@ -1,5 +1,5 @@
 /**
- * Server-side URL matching for the advisor's fetch_url approval rule.
+ * Server-side URL matching for the assistant's fetch_url approval rule.
  * A URL is "known" (no approval needed) only when the exact normalized URL
  * (after WHATWG URL normalization with the fragment removed) is:
  *   (a) one of the user's article URLs,
@@ -172,28 +172,30 @@ export async function isKnownUrlForUser(opts: {
       if (normalizeComparableUrl(row.url) === target) return true;
     }
 
-    // (b) Links inside article content/summary.
-    if (hostPath) {
-      const pathname = parsed.pathname;
-      const candidateOr: Array<
-        | { content: { contains: string; mode: "insensitive" } }
-        | { summary: { contains: string; mode: "insensitive" } }
-      > = [
-        { content: { contains: hostPath, mode: "insensitive" } },
-        { summary: { contains: hostPath, mode: "insensitive" } },
-      ];
-      if (pathname && pathname !== "/" && pathname.length > 1) {
-        candidateOr.push(
-          { content: { contains: pathname, mode: "insensitive" } },
-          { summary: { contains: pathname, mode: "insensitive" } }
-        );
-      }
+    // (b) Links inside article content/summary. A bare host is usually written
+    // without the trailing slash that normalization adds.
+    const { pathname } = parsed;
+    const absolute = pathname === "/" ? parsed.host : hostPath;
+    const mentions = (value: string) => {
+      const contains = { contains: value, mode: "insensitive" as const };
+      return [{ content: contains }, { summary: contains }];
+    };
+    const candidateFilters = [
+      { OR: mentions(absolute) },
+      // Relative links only resolve to this host in articles from this host.
+      ...(pathname !== "/"
+        ? [
+            {
+              url: { contains: parsed.host, mode: "insensitive" as const },
+              OR: mentions(pathname.slice(pathname.lastIndexOf("/") + 1) || pathname),
+            },
+          ]
+        : []),
+    ];
+    for (const filter of candidateFilters) {
       const candidates = await prisma.article.findMany({
-        where: {
-          feed: { userId: opts.userId },
-          OR: candidateOr,
-        },
-        select: { id: true, url: true, content: true, summary: true },
+        where: { feed: { userId: opts.userId }, ...filter },
+        select: { url: true, content: true, summary: true },
         orderBy: [{ createdAt: "desc" }, { seq: "desc" }],
         take: MAX_ARTICLE_CONTENT_CANDIDATES,
       });

@@ -255,7 +255,10 @@ export function ToolStepCard({
   );
 
   const preparing = !approval && view.state === "approval-requested";
-  const showApprovalCard = Boolean(approval && !approval.auto) || preparing;
+  // An approved fetch has a result worth reading: show it like any other step.
+  const fetched = view.toolName === "fetch_url" && approval?.status === "done";
+  const showApprovalCard =
+    (Boolean(approval && !approval.auto) && !fetched) || preparing;
   if (showApprovalCard) {
     return (
       <ApprovalCard
