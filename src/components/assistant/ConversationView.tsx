@@ -20,6 +20,15 @@ import {
   type BudgetMessage,
 } from "@/lib/ai/conversation/budget";
 import { useAssistant } from "./AssistantProvider";
+import { AgentIcon } from "@/components/agent-icon";
+import {
+  ALL_TOOL_NAMES,
+  isCatalogToolName,
+} from "@/lib/ai/tools/catalog";
+import {
+  READING_ASSISTANT_ICON,
+  READING_ASSISTANT_NAME,
+} from "@/lib/ai/agents-shared";
 import { CompactionDivider } from "./CompactionDivider";
 import { Composer, type ComposerChip } from "./Composer";
 import { ContextUsageMeter } from "./ContextUsageMeter";
@@ -32,6 +41,7 @@ import {
   type ChatModelsData,
   type ContextItemDTO,
   type ConversationActivityDTO,
+  type ConversationAgentDTO,
   type ConversationApprovalDTO,
   type ConversationCompactionDTO,
   type ConversationDetailDTO,
@@ -216,6 +226,18 @@ type PendingConfirmAction =
   | { kind: "edit"; messageId: string; text: string; hasExecutedActions?: boolean }
   | { kind: "regenerate"; messageId: string; hasExecutedActions?: boolean };
 
+/** useChat puts the raw response body in the message; show its `error` text. */
+function chatErrorText(err: Error): string {
+  try {
+    const parsed: unknown = JSON.parse(err.message);
+    const text = (parsed as { error?: unknown } | null)?.error;
+    if (typeof text === "string" && text) return text;
+  } catch {
+    // Not JSON: already readable.
+  }
+  return err.message || "AI request failed";
+}
+
 export function ConversationView({
   conversationId,
   isNew,
@@ -230,6 +252,15 @@ export function ConversationView({
     removePending,
     clearPending,
     markConversationCreated,
+    agents,
+    agentsLoaded,
+    agentsFetched,
+    refreshAgents,
+    customInstructions,
+    language,
+    newAgentId,
+    setNewAgentId,
+    setActiveAgentDisplay,
   } = useAssistant();
 
   const [input, setInput] = useState("");
@@ -250,7 +281,13 @@ export function ConversationView({
   const [modelsLoaded, setModelsLoaded] = useState(false);
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
   const [selectedEffort, setSelectedEffort] = useState<EffortLevel | null>(null);
+  const [selectionReady, setSelectionReady] = useState(false);
+  const [conversationAgent, setConversationAgent] =
+    useState<ConversationAgentDTO | null>(null);
   const selectionInitializedRef = useRef(false);
+  const modelTouchedRef = useRef(false);
+  const prevNewAgentDefaultKeyRef = useRef<string | null>(null);
+  const sendLockRef = useRef(false);
   const startedAsNewRef = useRef(isNew);
   const initialAssistantRef = useRef<{
     modelId: string | null;
@@ -329,6 +366,9 @@ export function ConversationView({
         setContextItems(json.data.contextItems);
         setCompaction(json.data.compaction ?? null);
         setServerActivity(json.data.activity ?? null);
+        if (json.data.agent) {
+          setConversationAgent(json.data.agent as ConversationAgentDTO);
+        }
       }
     } catch {
       /* loadConversation runs once the reply finishes */
@@ -496,6 +536,10 @@ export function ConversationView({
                 (id): id is string => typeof id === "string"
               )
             : [];
+          const agentId =
+            typeof body?.agentId === "string" && body.agentId
+              ? body.agentId
+              : null;
 
           if (action === "answer") {
             const targetId =
@@ -583,6 +627,7 @@ export function ConversationView({
                 ),
               },
               ...(attachArticleIds.length > 0 ? { attachArticleIds } : {}),
+              ...(agentId ? { agentId } : {}),
               ...(modelId ? { modelId } : {}),
               ...(effort ? { effort } : {}),
             },
@@ -617,7 +662,7 @@ export function ConversationView({
       ) {
         return;
       }
-      toast.error(err.message || "AI request failed");
+      toast.error(chatErrorText(err));
     },
   });
 
@@ -647,6 +692,7 @@ export function ConversationView({
         setContextItems(conv.contextItems);
         setCompaction(conv.compaction ?? null);
         setServerActivity(conv.activity ?? null);
+        setConversationAgent(conv.agent ?? null);
         setMessages(conv.messages.map(dtoToUIMessage));
         setDbStreaming(hasStreaming);
         if (!conv.activity && !hasStreaming) {
@@ -717,55 +763,203 @@ export function ConversationView({
     [modelEntries]
   );
 
+  const selectedNewAgent = useMemo(() => {
+    // Right after the first send the server's copy is not loaded yet, so keep
+    // using the picked agent until it is.
+    if ((!isNew && conversationAgent) || !newAgentId) return null;
+    return agents.find((agent) => agent.id === newAgentId) ?? null;
+  }, [isNew, conversationAgent, newAgentId, agents]);
+
+  const effectiveConversationAgent = useMemo<ConversationAgentDTO | null>(() => {
+    if (isNew || !conversationAgent) return null;
+    if (conversationAgent.deleted) {
+      return {
+        id: null,
+        name: READING_ASSISTANT_NAME,
+        icon: READING_ASSISTANT_ICON,
+        deleted: true,
+        previousName: conversationAgent.previousName,
+        prompt: "",
+        tools: [...ALL_TOOL_NAMES],
+        modelId: null,
+        effort: null,
+      };
+    }
+    const liveAgent = conversationAgent.id
+      ? agents.find((agent) => agent.id === conversationAgent.id) ?? null
+      : null;
+    return {
+      id: conversationAgent.id,
+      name: liveAgent?.name ?? conversationAgent.name,
+      icon: liveAgent?.icon ?? conversationAgent.icon,
+      deleted: false,
+      previousName: conversationAgent.previousName,
+      prompt: liveAgent?.prompt ?? conversationAgent.prompt ?? "",
+      tools: liveAgent?.tools ?? conversationAgent.tools ?? [...ALL_TOOL_NAMES],
+      modelId: liveAgent ? liveAgent.modelId : conversationAgent.modelId ?? null,
+      effort: liveAgent ? liveAgent.effort : conversationAgent.effort ?? null,
+    };
+  }, [isNew, conversationAgent, agents]);
+
+  // The agent list can be older or newer than this conversation (agents may be
+  // created or deleted elsewhere), so only the server decides it was deleted.
+  const conversationAgentId = conversationAgent?.id ?? null;
+  useEffect(() => {
+    if (isNew || !agentsFetched || !conversationAgentId) return;
+    if (agents.some((agent) => agent.id === conversationAgentId)) return;
+    void refreshContextItems();
+  }, [isNew, agentsFetched, agents, conversationAgentId, refreshContextItems]);
+
+  const activeAgentSource = useMemo(() => {
+    if (isNew) {
+      return selectedNewAgent
+        ? {
+            id: selectedNewAgent.id,
+            name: selectedNewAgent.name,
+            icon: selectedNewAgent.icon,
+            deleted: false,
+            previousName: null as string | null,
+          }
+        : {
+            id: null,
+            name: READING_ASSISTANT_NAME,
+            icon: READING_ASSISTANT_ICON,
+            deleted: false,
+            previousName: null as string | null,
+          };
+    }
+    if (!effectiveConversationAgent) return null;
+    return {
+      id: effectiveConversationAgent.id,
+      name: effectiveConversationAgent.name,
+      icon: effectiveConversationAgent.icon,
+      deleted: effectiveConversationAgent.deleted,
+      previousName: effectiveConversationAgent.previousName,
+    };
+  }, [isNew, selectedNewAgent, effectiveConversationAgent]);
+
+  useEffect(() => {
+    if (!activeAgentSource) return;
+    setActiveAgentDisplay({
+      id: activeAgentSource.id,
+      name: activeAgentSource.name,
+      icon: activeAgentSource.icon,
+      deleted: activeAgentSource.deleted,
+      previousName: activeAgentSource.previousName,
+    });
+  }, [activeAgentSource, setActiveAgentDisplay]);
+
+  const effectiveAgentPrompt =
+    (effectiveConversationAgent ?? selectedNewAgent)?.prompt ?? "";
+  const effectiveAllowedToolNames = useMemo(() => {
+    const raw =
+      (effectiveConversationAgent ?? selectedNewAgent)?.tools ?? ALL_TOOL_NAMES;
+    return [...new Set(raw.filter(isCatalogToolName))];
+  }, [selectedNewAgent, effectiveConversationAgent]);
+
+  const applyPreferredModel = useCallback(
+    (
+      candidates: Array<{
+        modelId?: string | null;
+        effort?: string | null;
+      }>
+    ) => {
+      const allModels = modelEntries.map(({ model }) => model);
+      if (!chatModels || allModels.length === 0) {
+        setSelectedModelId(null);
+        setSelectedEffort(null);
+        return;
+      }
+      let nextModel: ChatModelDTO | null = null;
+      let nextEffort: EffortLevel | null = null;
+      const ordered = [
+        ...candidates,
+        {
+          modelId: chatModels.default?.modelId ?? null,
+          effort: chatModels.default?.effort ?? null,
+        },
+      ];
+      for (const candidate of ordered) {
+        if (!candidate.modelId) continue;
+        const match =
+          allModels.find((model) => model.id === candidate.modelId) ?? null;
+        if (!match) continue;
+        nextModel = match;
+        nextEffort = resolveEffort(
+          match,
+          candidate.effort ?? match.defaultEffort
+        );
+        break;
+      }
+      if (!nextModel) {
+        nextModel = allModels[0];
+        nextEffort = resolveEffort(nextModel, null);
+      }
+      setSelectedModelId(nextModel.id);
+      setSelectedEffort(nextEffort);
+    },
+    [chatModels, modelEntries]
+  );
+
   // Initialize the picker once both the conversation and model list are known.
   // Later refetches (polling, onFinish) must not overwrite the user's choice.
   useEffect(() => {
     if (selectionInitializedRef.current) return;
     if (!modelsLoaded || !historyReady) return;
+    if (isNew && !agentsLoaded) return;
     selectionInitializedRef.current = true;
-    if (!chatModels || modelEntries.length === 0) return;
+    prevNewAgentDefaultKeyRef.current = isNew
+      ? `${selectedNewAgent?.id ?? ""}|${selectedNewAgent?.modelId ?? ""}|${selectedNewAgent?.effort ?? ""}`
+      : null;
 
-    const allModels = modelEntries.map(({ model }) => model);
-    let nextModel: ChatModelDTO | null = null;
-    let nextEffort: EffortLevel | null = null;
-
+    const candidates: Array<{ modelId?: string | null; effort?: string | null }> =
+      [];
     if (!startedAsNewRef.current) {
       const lastAssistant = initialAssistantRef.current;
-      const lastModelId = lastAssistant?.modelId ?? null;
-      const storedModel = lastModelId
-        ? allModels.find((m) => m.id === lastModelId) ?? null
-        : null;
-      if (storedModel) {
-        nextModel = storedModel;
-        nextEffort = resolveEffort(
-          storedModel,
-          lastAssistant?.effort ?? storedModel.defaultEffort
-        );
+      if (lastAssistant?.modelId) {
+        candidates.push({
+          modelId: lastAssistant.modelId,
+          effort: lastAssistant.effort,
+        });
       }
-    }
-
-    if (!nextModel) {
-      const defaultModelId = chatModels.default?.modelId ?? null;
-      const defaultModel = defaultModelId
-        ? allModels.find((m) => m.id === defaultModelId) ?? null
-        : null;
-      if (defaultModel) {
-        nextModel = defaultModel;
-        nextEffort = resolveEffort(
-          defaultModel,
-          chatModels.default?.effort ?? defaultModel.defaultEffort
-        );
+      if (effectiveConversationAgent?.modelId) {
+        candidates.push({
+          modelId: effectiveConversationAgent.modelId,
+          effort: effectiveConversationAgent.effort,
+        });
       }
+    } else if (selectedNewAgent?.modelId) {
+      candidates.push({
+        modelId: selectedNewAgent.modelId,
+        effort: selectedNewAgent.effort,
+      });
     }
+    applyPreferredModel(candidates);
+    setSelectionReady(true);
+  }, [
+    modelsLoaded,
+    historyReady,
+    isNew,
+    agentsLoaded,
+    selectedNewAgent,
+    effectiveConversationAgent,
+    applyPreferredModel,
+  ]);
 
-    if (!nextModel) {
-      nextModel = allModels[0];
-      nextEffort = resolveEffort(nextModel, null);
-    }
-
-    setSelectedModelId(nextModel.id);
-    setSelectedEffort(nextEffort);
-  }, [modelsLoaded, historyReady, chatModels, modelEntries]);
+  // Switching agents (or editing the selected agent's default model) in a new
+  // conversation follows the agent default unless the user picked by hand.
+  useEffect(() => {
+    if (!isNew || !selectionInitializedRef.current) return;
+    const key = `${selectedNewAgent?.id ?? ""}|${selectedNewAgent?.modelId ?? ""}|${selectedNewAgent?.effort ?? ""}`;
+    if (prevNewAgentDefaultKeyRef.current === key) return;
+    prevNewAgentDefaultKeyRef.current = key;
+    if (modelTouchedRef.current) return;
+    const candidates: Array<{ modelId?: string | null; effort?: string | null }> =
+      selectedNewAgent?.modelId
+        ? [{ modelId: selectedNewAgent.modelId, effort: selectedNewAgent.effort }]
+        : [];
+    applyPreferredModel(candidates);
+  }, [isNew, selectedNewAgent, applyPreferredModel]);
 
   const selectedModel = selectedModelId
     ? modelById.get(selectedModelId) ?? null
@@ -776,12 +970,18 @@ export function ConversationView({
     (nextModelId: string) => {
       const nextModel = modelById.get(nextModelId);
       if (!nextModel) return;
+      modelTouchedRef.current = true;
       setSelectedModelId(nextModel.id);
       // Keep the current effort when supported; otherwise use the new default.
       setSelectedEffort(resolveEffort(nextModel, selectedEffort));
     },
     [modelById, selectedEffort]
   );
+
+  const handleEffortChange = useCallback((effort: EffortLevel) => {
+    modelTouchedRef.current = true;
+    setSelectedEffort(effort);
+  }, []);
 
   // Poll only `activity` while a local send/edit/regenerate POST is pending so
   // "Compacting…" displays without overwriting useChat's optimistic message.
@@ -926,8 +1126,11 @@ export function ConversationView({
 
   const meterEstimate = useMemo(() => {
     if (!selectedModel) return null;
-    const instructions = buildConversationInstructions("en", new Date(), {
+    const instructions = buildConversationInstructions(language, new Date(), {
       toolsEnabled: selectedModel.supportsTools,
+      allowedToolNames: effectiveAllowedToolNames,
+      customInstructions,
+      agentPrompt: effectiveAgentPrompt,
     });
     const activePending = editingMessageId
       ? editNewAttachments
@@ -968,6 +1171,10 @@ export function ConversationView({
     compaction,
     input,
     editKeptIds,
+    language,
+    effectiveAllowedToolNames,
+    customInstructions,
+    effectiveAgentPrompt,
   ]);
 
   const canCompact = useMemo(() => {
@@ -1130,55 +1337,71 @@ export function ConversationView({
     async (text: string) => {
       const trimmed = text.trim();
       if (!trimmed || isBusy) return;
-
-      clearError();
-      setSuppressError(false);
-      setInput("");
-
-      const attachArticleIds = pendingAttachments.map((a) => a.id);
-      const messageId = crypto.randomUUID?.() ?? `msg-${Date.now()}`;
-      sendAcceptedRef.current = false;
-      cancelledResponseRef.current = false;
-      lostResponseAdoptedRef.current = false;
-      streamMismatchRef.current = false;
-      answerFailureMessageRef.current = null;
-      requestKindRef.current = "send";
-      requestMetaRef.current = { messageId, text: trimmed };
+      if (isNew && (!agentsLoaded || !modelsLoaded || !selectionReady)) return;
+      if (sendLockRef.current) return;
+      sendLockRef.current = true;
 
       try {
-        await sendMessage(
-          { id: messageId, role: "user", parts: [{ type: "text", text: trimmed }] },
-          {
-            body: {
-              ...(attachArticleIds.length > 0 ? { attachArticleIds } : {}),
-              ...(selectedModelId ? { modelId: selectedModelId } : {}),
-              ...(selectedEffort ? { effort: selectedEffort } : {}),
-            },
+        clearError();
+        setSuppressError(false);
+        setInput("");
+
+        const attachArticleIds = pendingAttachments.map((a) => a.id);
+        const messageId = crypto.randomUUID?.() ?? `msg-${Date.now()}`;
+        sendAcceptedRef.current = false;
+        cancelledResponseRef.current = false;
+        lostResponseAdoptedRef.current = false;
+        streamMismatchRef.current = false;
+        answerFailureMessageRef.current = null;
+        requestKindRef.current = "send";
+        requestMetaRef.current = { messageId, text: trimmed };
+
+        try {
+          await sendMessage(
+            { id: messageId, role: "user", parts: [{ type: "text", text: trimmed }] },
+            {
+              body: {
+                ...(attachArticleIds.length > 0 ? { attachArticleIds } : {}),
+                ...(isNew && newAgentId ? { agentId: newAgentId } : {}),
+                ...(selectedModelId ? { modelId: selectedModelId } : {}),
+                ...(selectedEffort ? { effort: selectedEffort } : {}),
+              },
+            }
+          );
+          // A rejected or compaction-cancelled send saved nothing: give the text
+          // back (the attachments are still pending) so it can be sent again.
+          if (!sendAcceptedRef.current) {
+            setMessages((prev) => prev.filter((m) => m.id !== messageId));
+            setInput((current) => current || trimmed);
+            // The picked agent may have been deleted elsewhere.
+            if (isNew && newAgentId) void refreshAgents();
+            return;
           }
-        );
-        // A rejected or compaction-cancelled send saved nothing: give the text
-        // back (the attachments are still pending) so it can be sent again.
-        if (!sendAcceptedRef.current) {
-          setMessages((prev) => prev.filter((m) => m.id !== messageId));
-          setInput((current) => current || trimmed);
-          return;
+          // After sending completes (or starts), sync contextItems if attachments were sent
+          if (attachArticleIds.length > 0 || lostResponseAdoptedRef.current) {
+            void loadConversation(false);
+          }
+        } catch (err) {
+          if (!sendAcceptedRef.current) {
+            setMessages((prev) => prev.filter((m) => m.id !== messageId));
+            setInput((current) => current || trimmed);
+          }
+          if (!cancelledResponseRef.current && !lostResponseAdoptedRef.current) {
+            toast.error(err instanceof Error ? err.message : "Failed to send message");
+          }
         }
-        // After sending completes (or starts), sync contextItems if attachments were sent
-        if (attachArticleIds.length > 0 || lostResponseAdoptedRef.current) {
-          void loadConversation(false);
-        }
-      } catch (err) {
-        if (!sendAcceptedRef.current) {
-          setMessages((prev) => prev.filter((m) => m.id !== messageId));
-          setInput((current) => current || trimmed);
-        }
-        if (!cancelledResponseRef.current && !lostResponseAdoptedRef.current) {
-          toast.error(err instanceof Error ? err.message : "Failed to send message");
-        }
+      } finally {
+        sendLockRef.current = false;
       }
     },
     [
       isBusy,
+      isNew,
+      agentsLoaded,
+      modelsLoaded,
+      selectionReady,
+      newAgentId,
+      refreshAgents,
       clearError,
       pendingAttachments,
       sendMessage,
@@ -1782,13 +2005,77 @@ export function ConversationView({
     )
       ? serverActivity.pending
       : null;
+  const pickerReady = agentsLoaded && modelsLoaded && selectionReady && historyReady;
+  const customStarters = isNew
+    ? (selectedNewAgent?.starterPrompts ?? [])
+        .map((item) => item.trim())
+        .filter(Boolean)
+    : [];
+  const starterButtons =
+    customStarters.length > 0
+      ? customStarters.map((text) => ({ label: text, text }))
+      : PRESET_PROMPTS.map((preset) => ({ label: preset.label, text: preset.q }));
+  const activeAgentDeleted =
+    !isNew && Boolean(effectiveConversationAgent?.deleted);
+  const deletedAgentName = effectiveConversationAgent?.previousName ?? null;
+  const selectedPickerIcon = selectedNewAgent?.icon ?? READING_ASSISTANT_ICON;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Message list */}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4">
+        {activeAgentDeleted && (
+          <div
+            role="status"
+            className="mb-3 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-300"
+          >
+            <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden />
+            <span>
+              {deletedAgentName
+                ? `The agent "${deletedAgentName}" was deleted. This conversation now uses the ${READING_ASSISTANT_NAME}.`
+                : `This conversation's agent was deleted. It now uses the ${READING_ASSISTANT_NAME}.`}
+            </span>
+          </div>
+        )}
         {messages.length === 0 && !reopenedPendingSend ? (
           <div className="flex h-full flex-col items-center justify-center gap-4 px-2 text-center">
+            {isNew && (
+              <div className="w-full max-w-xs space-y-1 text-left">
+                <label
+                  htmlFor={`agent-picker-${conversationId}`}
+                  className="text-[11px] font-medium text-muted-foreground"
+                >
+                  Agent
+                </label>
+                <div className="flex items-center gap-2">
+                  <AgentIcon
+                    name={selectedPickerIcon}
+                    size={15}
+                    className="shrink-0 text-primary"
+                  />
+                  <select
+                    id={`agent-picker-${conversationId}`}
+                    aria-label="Agent"
+                    value={newAgentId ?? ""}
+                    disabled={!agentsLoaded}
+                    onChange={(e) => setNewAgentId(e.target.value || null)}
+                    className="h-8 min-w-0 flex-1 rounded-lg border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50"
+                  >
+                    <option value="">{READING_ASSISTANT_NAME}</option>
+                    {agents.map((agent) => (
+                      <option key={agent.id} value={agent.id}>
+                        {agent.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {!agentsLoaded && (
+                  <p className="text-[11px] text-muted-foreground">
+                    Loading agents…
+                  </p>
+                )}
+              </div>
+            )}
             <div className="space-y-1">
               <p className="text-sm font-medium text-foreground">
                 Ask anything about your reading
@@ -1799,15 +2086,17 @@ export function ConversationView({
                   : "Start a conversation or attach an article below."}
               </p>
             </div>
-            <div className="flex flex-wrap justify-center gap-2">
-              {PRESET_PROMPTS.map((preset) => (
+            <div className="flex max-w-full flex-wrap justify-center gap-2">
+              {starterButtons.map((starter, index) => (
                 <button
-                  key={preset.label}
+                  key={`${index}-${starter.label.slice(0, 40)}`}
                   type="button"
-                  onClick={() => void handleSend(preset.q)}
-                  className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+                  title={starter.label}
+                  disabled={isBusy || (isNew && !pickerReady)}
+                  onClick={() => void handleSend(starter.text)}
+                  className="max-w-full rounded-lg border border-border bg-card px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  {preset.label}
+                  <span className="line-clamp-2 break-words">{starter.label}</span>
                 </button>
               ))}
             </div>
@@ -1908,7 +2197,7 @@ export function ConversationView({
             {error && !suppressError && (
               <div className="flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
                 <AlertTriangle size={13} className="mt-0.5 shrink-0" aria-hidden />
-                <span className="min-w-0 break-words">{error.message}</span>
+                <span className="min-w-0 break-words">{chatErrorText(error)}</span>
               </div>
             )}
             <div ref={scrollEndRef} />
@@ -1974,7 +2263,7 @@ export function ConversationView({
                     aria-label="Reasoning effort"
                     value={selectedEffort ?? ""}
                     onChange={(e) =>
-                      setSelectedEffort(e.target.value as EffortLevel)
+                      handleEffortChange(e.target.value as EffortLevel)
                     }
                     className="h-7 w-auto max-w-full shrink-0 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
                   >

@@ -1,7 +1,8 @@
 import type { Tool } from "ai";
 import type { z } from "zod";
+import type { ToolKind, ToolName } from "./catalog";
 
-export type ToolKind = "read" | "action";
+export type { ToolKind, ToolName };
 
 /**
  * Shared token budget across parallel tool calls within one step so multiple
@@ -50,11 +51,13 @@ export interface ToolContext {
   callDecisions: Map<string, ToolCallDecision>;
   /** In-flight automatically executed action promises for crash reconciliation. */
   autoActionPromises: Map<string, Promise<unknown>>;
+  /** Tools the current agent permits; checked fail-closed by the execution gate. */
+  allowedToolNames: ReadonlySet<string>;
   nextApprovalOrder: number;
 }
 
 export interface ToolDefinition {
-  name: string;
+  name: ToolName;
   kind: ToolKind;
   description: string;
   /** Present on tools that can require approval so DB rows can revalidate input. */
@@ -69,6 +72,7 @@ export function createToolContext(opts: {
   assistantMessageId: string;
   compactionThreshold: number;
   stepBudget: StepToolBudget;
+  allowedToolNames: ReadonlySet<string>;
   /** Calls this reply already has, so rows keep the order of the calls. */
   priorCallCount?: number;
 }): ToolContext {
@@ -82,6 +86,7 @@ export function createToolContext(opts: {
     fetchedUrlCache: new Map<string, FetchedUrlPage>(),
     callDecisions: new Map<string, ToolCallDecision>(),
     autoActionPromises: new Map<string, Promise<unknown>>(),
+    allowedToolNames: opts.allowedToolNames,
     nextApprovalOrder: opts.priorCallCount ?? 0,
   };
 }

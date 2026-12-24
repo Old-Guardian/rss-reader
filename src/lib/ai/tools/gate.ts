@@ -41,6 +41,9 @@ export function wrapToolForGate(
   if (!original) return toolObj;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   toolObj.execute = ((input: unknown, options: any) => {
+    if (!ctx.allowedToolNames.has(def.name)) {
+      return { error: `Tool "${def.name}" is not enabled for this agent.` };
+    }
     const toolCallId =
       typeof options?.toolCallId === "string" ? options.toolCallId : "";
     const decision = ctx.callDecisions.get(toolCallId);

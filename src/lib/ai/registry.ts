@@ -336,6 +336,74 @@ export async function resolveChatModel(
   });
 }
 
+export interface ChatModelPrecedenceOptions {
+  manualModelId?: string;
+  manualEffort?: EffortLevel;
+  lastReply?: { modelId?: string | null; effort?: string | null };
+  agentDefault?: { modelId?: string | null; effort?: string | null };
+}
+
+/**
+ * Resolve chat model with precedence: manual choice > model of the
+ * conversation's last reply > agent default > chat task default.
+ * A missing or unusable fallback candidate is skipped. An explicitly requested
+ * manual model that does not exist still throws AIModelNotFoundError.
+ */
+export async function resolveChatModelWithPrecedence(
+  userId: string,
+  options: ChatModelPrecedenceOptions
+): Promise<ResolvedTaskModel | null> {
+  if (options.manualModelId) {
+    return resolveChatModel(userId, {
+      modelId: options.manualModelId,
+      effort: options.manualEffort,
+    });
+  }
+
+  await ensureRegistry(userId);
+  let lastError: unknown = null;
+
+  const candidates: TaskModelSelection[] = [];
+  const addCandidate = async (
+    source: { modelId?: string | null; effort?: string | null } | undefined
+  ) => {
+    if (!source?.modelId) return;
+    const record = await prisma.aIModel.findFirst({
+      where: { id: source.modelId, provider: { userId } },
+      include: { provider: true },
+    });
+    if (!record) return;
+    candidates.push({
+      record,
+      requestedEffort: source.effort ?? record.defaultEffort,
+    });
+  };
+
+  await addCandidate(options.lastReply);
+  await addCandidate(options.agentDefault);
+
+  for (const candidate of candidates) {
+    try {
+      return await resolveModelSelection(candidate);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  const chatSelection = await selectTaskModel(userId, "chat");
+  if (!chatSelection) {
+    if (lastError) throw lastError;
+    return null;
+  }
+  try {
+    return await resolveModelSelection(chatSelection);
+  } catch (err) {
+    lastError = err;
+  }
+  if (lastError) throw lastError;
+  return null;
+}
+
 /**
  * The effective default chat model and effort, using the same precedence as
  * resolveTaskModel(userId, "chat") without constructing a runtime client.

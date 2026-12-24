@@ -3,6 +3,7 @@ import { READ_TOOL_DEFINITIONS } from "./read-tools";
 import { FETCH_URL_TOOL_DEFINITION } from "./fetch-url";
 import { ACTION_TOOL_DEFINITIONS } from "./action-tools";
 import { wrapToolForGate } from "./gate";
+import { ALL_TOOL_NAMES, getCatalogTool } from "./catalog";
 import type { ToolContext, ToolDefinition, ToolKind } from "./types";
 
 export const TOOL_REGISTRY: readonly ToolDefinition[] = [
@@ -11,8 +12,27 @@ export const TOOL_REGISTRY: readonly ToolDefinition[] = [
   ...ACTION_TOOL_DEFINITIONS,
 ];
 
+// Fail at startup if the client-safe catalog and the server registry drift.
+if (TOOL_REGISTRY.length !== ALL_TOOL_NAMES.length) {
+  throw new Error(
+    "Tool catalog and registry disagree: they must contain the same tool names."
+  );
+}
+for (const def of TOOL_REGISTRY) {
+  const catalogEntry = getCatalogTool(def.name);
+  if (!catalogEntry || catalogEntry.kind !== def.kind) {
+    throw new Error(
+      `Tool catalog and registry disagree for "${def.name}" (kind "${def.kind}").`
+    );
+  }
+}
+
 const BY_NAME = new Map<string, ToolDefinition>(
   TOOL_REGISTRY.map((def) => [def.name, def])
+);
+
+export const ALL_REGISTRY_TOOL_NAMES: readonly string[] = TOOL_REGISTRY.map(
+  (def) => def.name
 );
 
 export function isKnownTool(name: string): boolean {

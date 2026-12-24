@@ -3,7 +3,11 @@ import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
-import { AIModelNotFoundError, resolveChatModel } from "@/lib/ai/registry";
+import {
+  AIModelNotFoundError,
+  resolveChatModelWithPrecedence,
+} from "@/lib/ai/registry";
+import { loadConversationAgent } from "@/lib/ai/agents";
 import {
   markActiveCompactionCancelled,
   registerActiveGeneration,
@@ -62,7 +66,7 @@ export async function POST(
 
   const conv = await prisma.conversation.findFirst({
     where: { id, userId },
-    select: { id: true },
+    select: { id: true, agentId: true, agentName: true },
   });
   if (!conv) {
     return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
@@ -95,6 +99,7 @@ export async function POST(
           status: true,
           parts: true,
           modelId: true,
+          effort: true,
           createdAt: true,
         },
       }),
@@ -117,11 +122,30 @@ export async function POST(
       );
     }
 
+    const effectiveAgent = await loadConversationAgent({
+      userId,
+      agentId: conv.agentId,
+      agentName: conv.agentName,
+    });
+    const lastReplyForModel = [...messages]
+      .reverse()
+      .find((m) => m.role === "assistant");
+
     let resolved;
     try {
-      resolved = await resolveChatModel(userId, {
-        modelId: body.modelId,
-        effort: body.effort,
+      resolved = await resolveChatModelWithPrecedence(userId, {
+        manualModelId: body.modelId,
+        manualEffort: body.effort,
+        lastReply: lastReplyForModel
+          ? {
+              modelId: lastReplyForModel.modelId,
+              effort: lastReplyForModel.effort,
+            }
+          : undefined,
+        agentDefault: {
+          modelId: effectiveAgent.defaultModelId,
+          effort: effectiveAgent.defaultEffort,
+        },
       });
     } catch (err) {
       if (err instanceof AIModelNotFoundError) {

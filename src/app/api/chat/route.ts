@@ -8,8 +8,15 @@ import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import {
   AIModelNotFoundError,
   resolveChatModel,
+  resolveChatModelWithPrecedence,
   type ResolvedTaskModel,
 } from "@/lib/ai/registry";
+import {
+  loadAgentForUser,
+  loadAllowedToolNamesForConversation,
+  loadConversationAgent,
+  type EffectiveAgent,
+} from "@/lib/ai/agents";
 import {
   beginActiveCompaction,
   finishActiveCompaction,
@@ -18,6 +25,7 @@ import {
   type PendingChatRequest,
 } from "@/lib/ai/conversation/active";
 import {
+  checkInstructionsFit,
   computeContextBudget,
   countToolSteps,
   estimateMessageTokens,
@@ -70,6 +78,13 @@ class AnswerConflictError extends Error {
   }
 }
 
+class AgentNotFoundError extends Error {
+  constructor() {
+    super("Agent not found. It may have been deleted.");
+    this.name = "AgentNotFoundError";
+  }
+}
+
 const userMessagePartSchema = z.object({
   type: z.literal("text"),
   text: z.string(),
@@ -89,6 +104,7 @@ const requestBaseSchema = z.object({
 
 const sendRequestSchema = requestBaseSchema.extend({
   action: z.literal("send"),
+  agentId: z.string().trim().min(1).max(128).nullable().optional(),
   message: userMessageSchema,
   attachArticleIds: z
     .array(z.string().trim().min(1))
@@ -209,6 +225,50 @@ export async function POST(req: NextRequest): Promise<Response> {
   return handleChatRequest(body, userId);
 }
 
+type ConversationAgentRow = {
+  id: string;
+  userId: string;
+  title: string | null;
+  agentId: string | null;
+  agentName: string | null;
+};
+
+async function resolveRequestAgent(opts: {
+  userId: string;
+  existingConv: ConversationAgentRow | null;
+  requestedAgentId: string | null | undefined;
+  action: "send" | "edit" | "regenerate";
+}): Promise<EffectiveAgent> {
+  if (opts.existingConv) {
+    return loadConversationAgent({
+      userId: opts.userId,
+      agentId: opts.existingConv.agentId,
+      agentName: opts.existingConv.agentName,
+    });
+  }
+  if (opts.action === "send" && opts.requestedAgentId) {
+    const loaded = await loadAgentForUser(opts.requestedAgentId, opts.userId);
+    if (!loaded) throw new AgentNotFoundError();
+    return loaded;
+  }
+  return loadConversationAgent({
+    userId: opts.userId,
+    agentId: null,
+    agentName: null,
+  });
+}
+
+function instructionsTooLongResponse(): NextResponse {
+  return NextResponse.json(
+    {
+      error:
+        "The instructions are too long for the selected model's context. Shorten the custom instructions or agent instructions, or choose a model with a larger context.",
+      code: "instructions_too_long",
+    },
+    { status: 400 }
+  );
+}
+
 async function handleChatRequest(
   body: Exclude<ParsedChatRequest, { action: "answer" }>,
   userId: string
@@ -228,15 +288,35 @@ async function handleChatRequest(
   }
 
   // Verify ownership (do not create yet; resolve the model before any writes)
-  const existingConv = await prisma.conversation.findUnique({
+  let existingConv = await prisma.conversation.findUnique({
     where: { id: body.conversationId },
-    select: { id: true, userId: true, title: true },
+    select: {
+      id: true,
+      userId: true,
+      title: true,
+      agentId: true,
+      agentName: true,
+    },
   });
   if (existingConv && existingConv.userId !== userId) {
     return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
   }
   if (body.action !== "send" && !existingConv) {
     return NextResponse.json({ error: "Message not found" }, { status: 404 });
+  }
+  if (
+    existingConv &&
+    body.action === "send" &&
+    body.agentId &&
+    existingConv.agentId !== body.agentId
+  ) {
+    return NextResponse.json(
+      {
+        error:
+          "This conversation's agent is fixed once it starts and cannot be changed.",
+      },
+      { status: 409 }
+    );
   }
 
   // Recover interrupted uploads/approvals before registering this request.
@@ -256,6 +336,63 @@ async function handleChatRequest(
   let generationStarted = false;
 
   try {
+    // Re-read after taking the per-conversation lock so two concurrent first
+    // sends cannot both create the conversation or choose different agents.
+    const freshConv = await prisma.conversation.findUnique({
+      where: { id: body.conversationId },
+      select: {
+        id: true,
+        userId: true,
+        title: true,
+        agentId: true,
+        agentName: true,
+      },
+    });
+    if (freshConv && freshConv.userId !== userId) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+    if (!existingConv && freshConv) {
+      existingConv = freshConv;
+      if (body.action !== "send") {
+        return NextResponse.json({ error: "Message not found" }, { status: 404 });
+      }
+    } else if (existingConv && freshConv) {
+      existingConv = freshConv;
+    } else if (existingConv && !freshConv) {
+      return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
+    }
+    if (
+      existingConv &&
+      body.action === "send" &&
+      body.agentId &&
+      existingConv.agentId !== body.agentId
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "This conversation's agent is fixed once it starts and cannot be changed.",
+        },
+        { status: 409 }
+      );
+    }
+
+    const requestedNewAgentId =
+      !existingConv && body.action === "send" ? body.agentId ?? null : null;
+    let effectiveAgent: EffectiveAgent;
+    try {
+      effectiveAgent = await resolveRequestAgent({
+        userId,
+        existingConv,
+        requestedAgentId: requestedNewAgentId,
+        action: body.action,
+      });
+    } catch (err) {
+      if (err instanceof AgentNotFoundError) {
+        return NextResponse.json({ error: err.message }, { status: 404 });
+      }
+      throw err;
+    }
+
     // Read current history, items, and compactions first so invalid
     // edit/regenerate targets fail with a 4xx before model resolution and writes.
     const [existingMessages, existingContextItems, existingCompactions] =
@@ -270,6 +407,7 @@ async function handleChatRequest(
             parts: true,
             status: true,
             modelId: true,
+            effort: true,
             inputTokens: true,
             lastStepInputTokens: true,
             omittedTurns: true,
@@ -407,12 +545,45 @@ async function handleChatRequest(
       return NextResponse.json({ error: "Message already exists" }, { status: 409 });
     }
 
-    // Resolve the selected model (or the "chat" task default) before writes (I14)
+    const lastReplyMessage = (() => {
+      if (existingMessages.length === 0) return null;
+      if (body.action === "edit" && targetMessage) {
+        return (
+          [...existingMessages]
+            .reverse()
+            .find((m) => m.role === "assistant" && m.seq < targetMessage!.seq) ??
+          null
+        );
+      }
+      if (body.action === "regenerate" && targetMessage) {
+        return (
+          [...existingMessages]
+            .reverse()
+            .find(
+              (m) => m.role === "assistant" && m.seq <= targetMessage!.seq
+            ) ?? null
+        );
+      }
+      return [...existingMessages].reverse().find((m) => m.role === "assistant") ?? null;
+    })();
+
+    // Resolve the selected model before writes: manual > last reply > agent
+    // default > chat default (deleted/unusable fallback candidates skip ahead).
     let resolved: ResolvedTaskModel | null;
     try {
-      resolved = await resolveChatModel(userId, {
-        modelId: body.modelId,
-        effort: body.effort,
+      resolved = await resolveChatModelWithPrecedence(userId, {
+        manualModelId: body.modelId,
+        manualEffort: body.effort,
+        lastReply: lastReplyMessage
+          ? {
+              modelId: lastReplyMessage.modelId,
+              effort: lastReplyMessage.effort,
+            }
+          : undefined,
+        agentDefault: {
+          modelId: effectiveAgent.defaultModelId,
+          effort: effectiveAgent.defaultEffort,
+        },
       });
     } catch (err) {
       if (err instanceof AIModelNotFoundError) {
@@ -440,7 +611,7 @@ async function handleChatRequest(
         : Promise.resolve([]),
       prisma.aISettings.findUnique({
         where: { userId },
-        select: { language: true },
+        select: { language: true, customInstructions: true },
       }),
     ]);
 
@@ -560,10 +731,25 @@ async function handleChatRequest(
     }
 
     const language = aiSettings?.language || "en";
-    const toolsEnabled = Boolean(resolved.record.supportsTools);
+    const modelSupportsTools = Boolean(resolved.record.supportsTools);
+    const allowedToolNames = effectiveAgent.allowedToolNames;
+    const toolsEnabled = modelSupportsTools && allowedToolNames.length > 0;
     const instructions = buildConversationInstructions(language, new Date(), {
-      toolsEnabled,
+      toolsEnabled: modelSupportsTools,
+      allowedToolNames,
+      customInstructions: aiSettings?.customInstructions ?? "",
+      agentPrompt: effectiveAgent.prompt,
     });
+    const instructionsFit = checkInstructionsFit({
+      instructions,
+      contextLength: resolved.record.contextLength,
+      maxOutput: resolved.record.maxOutput,
+      providerKind: resolved.effectiveKind,
+      effort: resolved.effort,
+    });
+    if (!instructionsFit.ok) {
+      return instructionsTooLongResponse();
+    }
 
     const effectiveCompaction = selectEffectiveCompaction(
       existingCompactions.map((c) => ({
@@ -749,8 +935,20 @@ async function handleChatRequest(
     // existing history and pending approvals untouched.
     await prisma.$transaction(async (tx) => {
       if (!existingConv) {
+        if (requestedNewAgentId) {
+          const agentExists = await tx.agent.findFirst({
+            where: { id: requestedNewAgentId, userId },
+            select: { id: true },
+          });
+          if (!agentExists) throw new AgentNotFoundError();
+        }
         await tx.conversation.create({
-          data: { id: body.conversationId, userId, lastMessageAt: now },
+          data: {
+            id: body.conversationId,
+            userId,
+            agentId: requestedNewAgentId,
+            lastMessageAt: now,
+          },
         });
       } else {
         const stillExists = await tx.conversation.findUnique({
@@ -977,6 +1175,8 @@ async function handleChatRequest(
       maxOutputTokens,
       compactionThreshold,
       toolsEnabled,
+      modelSupportsTools,
+      allowedToolNames,
       controller,
       isFirstTurn,
       titleUserText,
@@ -988,6 +1188,9 @@ async function handleChatRequest(
     generationStarted = true;
     return response;
   } catch (err) {
+    if (err instanceof AgentNotFoundError) {
+      return NextResponse.json({ error: err.message }, { status: 404 });
+    }
     if (err instanceof ConversationDeletedError) {
       return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
     }
@@ -1057,7 +1260,7 @@ async function handleAnswer(
 ): Promise<Response> {
   const conv = await prisma.conversation.findUnique({
     where: { id: body.conversationId },
-    select: { id: true, userId: true, title: true },
+    select: { id: true, userId: true, title: true, agentId: true, agentName: true },
   });
   if (!conv || conv.userId !== userId) {
     return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
@@ -1076,6 +1279,13 @@ async function handleAnswer(
   let streamStarted = false;
 
   try {
+    // Load the conversation's agent fresh for this request (edits apply now).
+    const effectiveAgent = await loadConversationAgent({
+      userId,
+      agentId: conv.agentId,
+      agentName: conv.agentName,
+    });
+
     const message = await prisma.conversationMessage.findFirst({
       where: { id: body.messageId, conversationId: conv.id },
       select: {
@@ -1182,6 +1392,12 @@ async function handleAnswer(
     // If this answer resumes generation, make the refusable checks before
     // writing anything. The row stays pending on any failure.
     let resolved: ResolvedTaskModel | null = null;
+    let answerSetup: {
+      instructions: string;
+      modelSupportsTools: boolean;
+      allowedToolNames: string[];
+      toolsEnabled: boolean;
+    } | null = null;
     if (willResume) {
       const rl = await checkRateLimit(`ai:chat:${userId}`, 30, 60);
       if (!rl.allowed) {
@@ -1230,6 +1446,37 @@ async function handleAnswer(
           { status: 409 }
         );
       }
+
+      const answerSettings = await prisma.aISettings.findUnique({
+        where: { userId },
+        select: { language: true, customInstructions: true },
+      });
+      const language = answerSettings?.language || "en";
+      const modelSupportsTools = Boolean(resolved.record.supportsTools);
+      const allowedToolNames = effectiveAgent.allowedToolNames;
+      const toolsEnabled = modelSupportsTools && allowedToolNames.length > 0;
+      const instructions = buildConversationInstructions(language, new Date(), {
+        toolsEnabled: modelSupportsTools,
+        allowedToolNames,
+        customInstructions: answerSettings?.customInstructions ?? "",
+        agentPrompt: effectiveAgent.prompt,
+      });
+      const fit = checkInstructionsFit({
+        instructions,
+        contextLength: resolved.record.contextLength,
+        maxOutput: resolved.record.maxOutput,
+        providerKind: resolved.effectiveKind,
+        effort: resolved.effort,
+      });
+      if (!fit.ok) {
+        return instructionsTooLongResponse();
+      }
+      answerSetup = {
+        instructions,
+        modelSupportsTools,
+        allowedToolNames,
+        toolsEnabled,
+      };
     }
 
     if (controller.signal.aborted) {
@@ -1307,7 +1554,15 @@ async function handleAnswer(
               select: { allowedTools: true },
             });
             if (!freshConv) throw new AnswerConflictError("Conversation not found");
-            if (!freshConv.allowedTools.includes(row.toolName)) {
+            const allowedNow = await loadAllowedToolNamesForConversation(
+              tx,
+              userId,
+              conv.id
+            );
+            if (
+              allowedNow?.includes(row.toolName) &&
+              !freshConv.allowedTools.includes(row.toolName)
+            ) {
               await tx.conversation.update({
                 where: { id: conv.id },
                 data: { allowedTools: { push: row.toolName } },
@@ -1370,6 +1625,13 @@ async function handleAnswer(
         },
       });
 
+      const executionAllowedToolNames =
+        (await loadAllowedToolNamesForConversation(
+          prisma,
+          userId,
+          conv.id
+        )) ?? effectiveAgent.allowedToolNames;
+
       let stoppedDuringExecution = false;
       let executionError: string | null = null;
       for (let i = 0; i < claimedRows.length; i++) {
@@ -1389,19 +1651,24 @@ async function handleAnswer(
         }
 
         let outcome: { output: unknown; errorText: string | null };
-        try {
-          outcome = await executeApprovedToolCall({
-            userId,
-            conversationId: conv.id,
-            messageId: message.id,
-            toolName: claimed.toolName,
-            input: claimed.input,
-            ...(await answerToolBudget(message, answerModel)),
-          });
-        } catch (err) {
-          const msg =
-            err instanceof Error ? err.message : "Tool execution failed.";
+        if (!executionAllowedToolNames.includes(claimed.toolName)) {
+          const msg = `Tool "${claimed.toolName}" is not enabled for this conversation's agent anymore, so it was not executed.`;
           outcome = { output: { error: msg }, errorText: msg };
+        } else {
+          try {
+            outcome = await executeApprovedToolCall({
+              userId,
+              conversationId: conv.id,
+              messageId: message.id,
+              toolName: claimed.toolName,
+              input: claimed.input,
+              ...(await answerToolBudget(message, answerModel)),
+            });
+          } catch (err) {
+            const msg =
+              err instanceof Error ? err.message : "Tool execution failed.";
+            outcome = { output: { error: msg }, errorText: msg };
+          }
         }
         const status = outcome.errorText ? "failed" : "done";
         const error = outcome.errorText;
@@ -1544,7 +1811,6 @@ async function handleAnswer(
         freshMessages,
         freshContextItems,
         freshCompactions,
-        aiSettings,
         freshConv,
       ] = await Promise.all([
         prisma.conversationMessage.findUnique({
@@ -1598,10 +1864,6 @@ async function handleAnswer(
             throughMessage: { select: { seq: true } },
           },
         }),
-        prisma.aISettings.findUnique({
-          where: { userId },
-          select: { language: true },
-        }),
         prisma.conversation.findUnique({
           where: { id: conv.id },
           select: { title: true },
@@ -1611,14 +1873,11 @@ async function handleAnswer(
       if (!freshMessage) {
         throw new Error("Message not found");
       }
-
-      const language = aiSettings?.language || "en";
-      const toolsEnabled = Boolean(resolved.record.supportsTools);
-      const instructions = buildConversationInstructions(
-        language,
-        new Date(),
-        { toolsEnabled }
-      );
+      if (!answerSetup) {
+        throw new Error("The reply setup was lost before continuing.");
+      }
+      const { instructions, modelSupportsTools, allowedToolNames, toolsEnabled } =
+        answerSetup;
 
       const earlierMessages = freshMessages.filter(
         (m) => m.seq < freshMessage.seq
@@ -1747,6 +2006,8 @@ async function handleAnswer(
         maxOutputTokens,
         compactionThreshold,
         toolsEnabled,
+        modelSupportsTools,
+        allowedToolNames,
         controller,
         isFirstTurn,
         titleUserText,

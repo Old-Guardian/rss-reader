@@ -2,10 +2,18 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
+import { CUSTOM_INSTRUCTIONS_MAX } from "@/lib/ai/agents-shared";
 
 const aiSettingsSchema = z.object({
   autoSummarize: z.boolean().optional(),
   language: z.string().min(2).optional(),
+  customInstructions: z
+    .string()
+    .max(
+      CUSTOM_INSTRUCTIONS_MAX,
+      `Custom instructions must be at most ${CUSTOM_INSTRUCTIONS_MAX} characters`
+    )
+    .optional(),
   briefingEnabled: z.boolean().optional(),
   briefingTimes: z.array(z.string()).optional(),
   briefingTimezone: z.string().optional(),
@@ -28,6 +36,7 @@ export async function GET(): Promise<NextResponse> {
     const defaults = {
       autoSummarize: false,
       language: "en",
+      customInstructions: "",
       briefingEnabled: false,
       briefingTimes: [],
       briefingTimezone: "Europe/Istanbul",
@@ -43,6 +52,7 @@ export async function GET(): Promise<NextResponse> {
       data: {
         autoSummarize: aiSettings.autoSummarize,
         language: aiSettings.language || defaults.language,
+        customInstructions: aiSettings.customInstructions ?? "",
         briefingEnabled: aiSettings.briefingEnabled,
         briefingTimes: aiSettings.briefingTimes,
         briefingTimezone: aiSettings.briefingTimezone,
@@ -75,6 +85,7 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
         userId: session.user.id,
         autoSummarize: data.autoSummarize ?? false,
         language: data.language ?? "en",
+        customInstructions: data.customInstructions ?? "",
         briefingEnabled: data.briefingEnabled ?? false,
         briefingTimes: data.briefingTimes ?? [],
         briefingTimezone: data.briefingTimezone ?? "Europe/Istanbul",
@@ -84,6 +95,7 @@ export async function PUT(req: NextRequest): Promise<NextResponse> {
       update: {
         ...(data.autoSummarize !== undefined && { autoSummarize: data.autoSummarize }),
         ...(data.language !== undefined && { language: data.language }),
+        ...(data.customInstructions !== undefined && { customInstructions: data.customInstructions }),
         ...(data.briefingEnabled !== undefined && { briefingEnabled: data.briefingEnabled }),
         ...(data.briefingTimes !== undefined && { briefingTimes: data.briefingTimes }),
         ...(data.briefingTimezone !== undefined && { briefingTimezone: data.briefingTimezone }),

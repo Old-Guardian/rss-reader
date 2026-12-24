@@ -39,7 +39,7 @@ Replacing the older part of a conversation with a summary in what the assistant 
 _Avoid_: Truncation, trimming, summary (that is a task)
 
 **Agent**:
-A named configuration a conversation runs as: its own instructions, default model and reasoning effort, and the tools it may use. The built-in one is the Reading assistant; users can create their own. It is chosen when a conversation starts and does not change afterwards.
+A named configuration a conversation runs as: its own instructions, default model and reasoning effort, and the tools it may use. The built-in one is the Reading assistant; users can create their own. It is chosen when a conversation starts and does not change afterwards. If an agent is deleted, its conversations continue with the Reading assistant.
 _Avoid_: Bot, persona, assistant profile
 
 **Action**:

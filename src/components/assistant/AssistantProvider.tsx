@@ -4,6 +4,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useState,
   useSyncExternalStore,
@@ -16,8 +17,13 @@ import {
   MAX_ATTACHED_ARTICLES,
   MAX_SIDEBAR_WIDTH,
   MIN_SIDEBAR_WIDTH,
+  type AgentDTO,
   type CurrentArticleInfo,
 } from "./types";
+import {
+  READING_ASSISTANT_ICON,
+  READING_ASSISTANT_NAME,
+} from "@/lib/ai/agents-shared";
 
 const STORAGE_OPEN_KEY = "assistant:open";
 const STORAGE_WIDTH_KEY = "assistant:width";
@@ -68,6 +74,22 @@ function clampWidth(w: number): number {
   return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(w)));
 }
 
+export interface ActiveAgentDisplay {
+  id: string | null;
+  name: string;
+  icon: string;
+  deleted?: boolean;
+  previousName?: string | null;
+}
+
+const READING_DISPLAY: ActiveAgentDisplay = {
+  id: null,
+  name: READING_ASSISTANT_NAME,
+  icon: READING_ASSISTANT_ICON,
+  deleted: false,
+  previousName: null,
+};
+
 export interface AssistantContextValue {
   open: boolean;
   setOpen: (next: boolean) => void;
@@ -90,6 +112,16 @@ export interface AssistantContextValue {
   openConversation: (id: string) => void;
   openWithCurrentArticle: (article?: CurrentArticleInfo) => void;
   markConversationCreated: () => void;
+  agents: AgentDTO[];
+  agentsLoaded: boolean;
+  agentsFetched: boolean;
+  refreshAgents: () => Promise<void>;
+  customInstructions: string;
+  language: string;
+  newAgentId: string | null;
+  setNewAgentId: (id: string | null) => void;
+  activeAgentDisplay: ActiveAgentDisplay;
+  setActiveAgentDisplay: (display: ActiveAgentDisplay) => void;
 }
 
 const AssistantContext = createContext<AssistantContextValue | null>(null);
@@ -108,6 +140,14 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const [isNewConversation, setIsNewConversation] = useState(true);
   const [manualAttachments, setManualAttachments] = useState<CurrentArticleInfo[]>([]);
   const [removedAutoIds, setRemovedAutoIds] = useState<Set<string>>(() => new Set());
+  const [agents, setAgents] = useState<AgentDTO[]>([]);
+  const [agentsLoaded, setAgentsLoaded] = useState(false);
+  const [agentsFetched, setAgentsFetched] = useState(false);
+  const [customInstructions, setCustomInstructions] = useState("");
+  const [language, setLanguage] = useState("en");
+  const [newAgentId, setNewAgentId] = useState<string | null>(null);
+  const [activeAgentDisplay, setActiveAgentDisplay] =
+    useState<ActiveAgentDisplay>(READING_DISPLAY);
 
   // A new, unsent conversation automatically follows the current article unless
   // the user removed that article's chip; @-mentioned articles stay attached
@@ -123,6 +163,64 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       ? manualAttachments
       : [currentArticle, ...others];
   }, [isNewConversation, currentArticle, removedAutoIds, manualAttachments]);
+
+  const refreshAgents = useCallback(async () => {
+    try {
+      const res = await fetch("/api/agents");
+      const json = await res.json().catch(() => null);
+      if (res.ok && Array.isArray(json?.data)) {
+        setAgents(json.data as AgentDTO[]);
+        setAgentsFetched(true);
+      }
+    } catch {
+      // Failure to load agents must not block chatting with the Reading assistant.
+    } finally {
+      setAgentsLoaded(true);
+    }
+  }, []);
+
+  const refreshAiSettings = useCallback(async () => {
+    try {
+      const res = await fetch("/api/settings/ai");
+      const json = await res.json().catch(() => null);
+      if (res.ok && json?.data) {
+        setLanguage(
+          typeof json.data.language === "string" && json.data.language
+            ? json.data.language
+            : "en"
+        );
+        setCustomInstructions(
+          typeof json.data.customInstructions === "string"
+            ? json.data.customInstructions
+            : ""
+        );
+      }
+    } catch {
+      /* keep defaults */
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAgents();
+    void refreshAiSettings();
+  }, [refreshAgents, refreshAiSettings]);
+
+  useEffect(() => {
+    const onAgentsChanged = () => {
+      void refreshAgents();
+      void refreshAiSettings();
+    };
+    window.addEventListener("assistant:agents-changed", onAgentsChanged);
+    return () =>
+      window.removeEventListener("assistant:agents-changed", onAgentsChanged);
+  }, [refreshAgents, refreshAiSettings]);
+
+  useEffect(() => {
+    if (!agentsLoaded || !newAgentId) return;
+    if (!agents.some((agent) => agent.id === newAgentId)) {
+      setNewAgentId(null);
+    }
+  }, [agentsLoaded, agents, newAgentId]);
 
   const restoreAuto = useCallback((articleId: string) => {
     setRemovedAutoIds((prev) => {
@@ -197,7 +295,11 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     setView("chat");
     setManualAttachments([]);
     setRemovedAutoIds(new Set());
-  }, []);
+    setNewAgentId(null);
+    setActiveAgentDisplay(READING_DISPLAY);
+    // Pick up agents created, edited or deleted on another device.
+    void refreshAgents();
+  }, [refreshAgents]);
 
   const openConversation = useCallback((id: string) => {
     setActiveConversationId(id);
@@ -205,9 +307,12 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     setConversationKey((k) => k + 1);
     setManualAttachments([]);
     setRemovedAutoIds(new Set());
+    setNewAgentId(null);
+    setActiveAgentDisplay(READING_DISPLAY);
     setView("chat");
     setOpen(true);
-  }, [setOpen]);
+    void refreshAgents();
+  }, [setOpen, refreshAgents]);
 
   const openWithCurrentArticle = useCallback(
     (article?: CurrentArticleInfo) => {
@@ -252,6 +357,16 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       openConversation,
       openWithCurrentArticle,
       markConversationCreated,
+      agents,
+      agentsLoaded,
+      agentsFetched,
+      refreshAgents,
+      customInstructions,
+      language,
+      newAgentId,
+      setNewAgentId,
+      activeAgentDisplay,
+      setActiveAgentDisplay,
     }),
     [
       open,
@@ -272,6 +387,14 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       openConversation,
       openWithCurrentArticle,
       markConversationCreated,
+      agents,
+      agentsLoaded,
+      agentsFetched,
+      refreshAgents,
+      customInstructions,
+      language,
+      newAgentId,
+      activeAgentDisplay,
     ]
   );
 

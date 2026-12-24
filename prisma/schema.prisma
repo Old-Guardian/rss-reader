@@ -35,6 +35,7 @@ model User {
   aiProviders       AIProvider[]
   aiTaskSettings    AITaskSetting[]
   conversations     Conversation[]
+  agents            Agent[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -230,6 +231,7 @@ model AISettings {
   briefingHours      Int      @default(24)
   briefingCategories String[] @default([])
   registryMigratedAt DateTime?
+  customInstructions String @default("")
 
   userId String @unique
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -421,6 +423,7 @@ model AIModel {
   taskSettings          AITaskSetting[]
   conversationMessages  ConversationMessage[]
   conversationCompactions ConversationCompaction[]
+  agents                Agent[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -445,18 +448,43 @@ model Conversation {
   id            String   @id // client-generated (useChat id), ownership verified server-side
   userId        String
   title         String?
+  agentId       String?  // effective Agent for this conversation; null = Reading assistant (or deleted agent)
+  agentName     String?  // name of a deleted agent so old conversations can say what replaced it
   allowedTools  String[] @default([]) // tools allowed for the rest of this conversation (article-state actions only)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
   lastMessageAt DateTime @default(now())
 
   user         User                      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  agent        Agent?                    @relation(fields: [agentId], references: [id], onDelete: SetNull)
   messages     ConversationMessage[]
   contextItems ConversationContextItem[]
   compactions  ConversationCompaction[]
   toolApprovals ConversationToolApproval[]
 
   @@index([userId, lastMessageAt])
+  @@index([agentId])
+}
+
+model Agent {
+  id             String   @id @default(cuid())
+  userId         String
+  name           String
+  icon           String
+  prompt         String   @default("")
+  modelId        String?  // AIModel.id, set null on model delete
+  effort         String?  // null = model default; ignored without a model
+  tools          String[] @default([])
+  starterPrompts String[] @default([])
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  model        AIModel?     @relation(fields: [modelId], references: [id], onDelete: SetNull)
+  conversations Conversation[]
+
+  @@index([userId])
+  @@index([modelId])
 }
 
 model ConversationMessage {
