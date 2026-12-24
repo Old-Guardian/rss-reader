@@ -134,9 +134,35 @@ export interface ConversationActivityDTO {
   pending: PendingChatRequestDTO | null;
 }
 
+export interface AgentDTO {
+  id: string;
+  name: string;
+  icon: string;
+  prompt: string;
+  modelId: string | null;
+  effort: EffortLevel | null;
+  tools: string[];
+  starterPrompts: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface ConversationAgentDTO {
+  id: string | null;
+  name: string;
+  icon: string;
+  deleted: boolean;
+  previousName: string | null;
+  prompt?: string;
+  tools?: string[];
+  modelId?: string | null;
+  effort?: EffortLevel | null;
+}
+
 export interface ConversationDetailDTO {
   id: string;
   title: string | null;
+  agent?: ConversationAgentDTO | null;
   createdAt: string;
   lastMessageAt: string;
   contextItems: ContextItemDTO[];

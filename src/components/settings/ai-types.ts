@@ -30,6 +30,17 @@ export interface ProviderDTO {
   models: ModelDTO[];
 }
 
+export interface AgentSettingDTO {
+  id: string;
+  name: string;
+  icon: string;
+  prompt: string;
+  modelId: string | null;
+  effort: EffortLevel | null;
+  tools: string[];
+  starterPrompts: string[];
+}
+
 export interface TaskSettingDTO {
   task: AITask;
   modelId: string | null;

@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { CardSkeleton, LANGUAGES, SaveBar, Select, SettingRow, SettingsCard } from "./primitives";
 import { AiProvidersSection } from "./AiProvidersSection";
 import { AiTasksSection } from "./AiTasksSection";
+import { AgentsSection, CustomInstructionsCard } from "./AgentsSection";
 import type { ProviderDTO, TaskSettingDTO } from "./ai-types";
 
 export function AiSection() {
@@ -12,6 +13,7 @@ export function AiSection() {
   const [providers, setProviders] = useState<ProviderDTO[]>([]);
   const [tasks, setTasks] = useState<TaskSettingDTO[]>([]);
   const [savedLanguage, setSavedLanguage] = useState("en");
+  const [savedInstructions, setSavedInstructions] = useState("");
 
   const reloadRegistry = useCallback(async () => {
     const [provRes, taskRes] = await Promise.all([
@@ -38,6 +40,11 @@ export function AiSection() {
         if (aiRes.ok) {
           const ad = await aiRes.json();
           setSavedLanguage(ad.data?.language || "en");
+          setSavedInstructions(
+            typeof ad.data?.customInstructions === "string"
+              ? ad.data.customInstructions
+              : ""
+          );
         }
       } catch {
         toast.error("Couldn't load AI settings");
@@ -52,6 +59,8 @@ export function AiSection() {
       <div className="space-y-6">
         <CardSkeleton rows={3} />
         <CardSkeleton rows={5} />
+        <CardSkeleton rows={3} />
+        <CardSkeleton rows={1} />
         <CardSkeleton rows={1} />
       </div>
     );
@@ -61,6 +70,11 @@ export function AiSection() {
     <div className="space-y-6">
       <AiProvidersSection providers={providers} onChanged={reloadRegistry} />
       <AiTasksSection providers={providers} savedTasks={tasks} onSaved={setTasks} />
+      <AgentsSection providers={providers} />
+      <CustomInstructionsCard
+        savedInstructions={savedInstructions}
+        onSaved={setSavedInstructions}
+      />
       <LanguageCard savedLanguage={savedLanguage} onSaved={setSavedLanguage} />
     </div>
   );
@@ -96,6 +110,7 @@ function LanguageCard({
       const d = await res.json().catch(() => ({}));
       if (res.ok) {
         onSaved(language);
+        window.dispatchEvent(new Event("assistant:agents-changed"));
         toast.success("Language saved");
       } else {
         toast.error(d.error || "Couldn't save language");

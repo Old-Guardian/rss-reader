@@ -2,6 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { History, MessageSquare, Plus, X } from "lucide-react";
+import { AgentIcon } from "@/components/agent-icon";
+import {
+  READING_ASSISTANT_ICON,
+  READING_ASSISTANT_NAME,
+} from "@/lib/ai/agents-shared";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { useAssistant } from "./AssistantProvider";
@@ -29,14 +34,43 @@ function AssistantPanelInner() {
     conversationKey,
     isNewConversation,
     startNewConversation,
+    agents,
+    newAgentId,
+    activeAgentDisplay,
   } = useAssistant();
+
+  const selectedNewAgent = newAgentId
+    ? agents.find((agent) => agent.id === newAgentId) ?? null
+    : null;
+  const headerAgent =
+    isNewConversation
+      ? selectedNewAgent
+        ? {
+            name: selectedNewAgent.name,
+            icon: selectedNewAgent.icon,
+          }
+        : {
+            name: READING_ASSISTANT_NAME,
+            icon: READING_ASSISTANT_ICON,
+          }
+      : activeAgentDisplay;
 
   return (
     <div data-assistant-panel="true" className="flex h-full min-h-0 flex-col bg-background">
       <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
-        <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-          <MessageSquare size={15} className="text-primary" aria-hidden />
-          <span>{view === "history" ? "History" : "Assistant"}</span>
+        <div className="flex min-w-0 items-center gap-2 text-sm font-semibold text-foreground">
+          {view === "history" ? (
+            <MessageSquare size={15} className="shrink-0 text-primary" aria-hidden />
+          ) : (
+            <AgentIcon
+              name={headerAgent.icon}
+              size={15}
+              className="shrink-0 text-primary"
+            />
+          )}
+          <span className="truncate" title={view === "history" ? "History" : headerAgent.name}>
+            {view === "history" ? "History" : headerAgent.name}
+          </span>
         </div>
         <div className="flex items-center gap-0.5">
           <Button
