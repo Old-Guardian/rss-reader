@@ -9,8 +9,26 @@ export interface ArticleScope {
   categoryId?: string;
   tagId?: string;
   saved?: boolean;
+  /**
+   * Controls whether saved links (the per-user system feed) are included:
+   * - undefined: legacy behavior (`isSystem: !!scope.saved`)
+   * - "articles": ordinary feed articles only (`isSystem: false`)
+   * - "saved": saved links only (`isSystem: true`)
+   * - "all": both ordinary articles and saved links
+   */
+  sourceScope?: "articles" | "saved" | "all";
   search?: string;
+  /**
+   * Multiple keywords that must ALL match (each keyword must appear in at
+   * least one searchable field). Distinct from `search`, which keeps the
+   * legacy single-phrase behavior for the article list UI.
+   */
+  keywords?: string[];
   filter?: string;
+  readStatus?: "all" | "read" | "unread";
+  bookmarked?: boolean;
+  publishedFrom?: Date | null;
+  publishedTo?: Date | null;
   /** IANA timezone used to compute "today"; defaults to DEFAULT_TIMEZONE. */
   tz?: string | null;
   /**
@@ -20,10 +38,22 @@ export interface ArticleScope {
   readSince?: Date | null;
 }
 
+function keywordMatchClause(keyword: string): Prisma.ArticleWhereInput {
+  return {
+    OR: [
+      { title: { contains: keyword, mode: "insensitive" } },
+      { content: { contains: keyword, mode: "insensitive" } },
+      { summary: { contains: keyword, mode: "insensitive" } },
+      { author: { contains: keyword, mode: "insensitive" } },
+      { feed: { title: { contains: keyword, mode: "insensitive" } } },
+    ],
+  };
+}
+
 /**
- * Prisma where-clause for the article list views. Shared by the list, its
- * counters and "mark all as read" so all three always agree on which
- * articles a view contains.
+ * Prisma where-clause for the article list views and assistant article search.
+ * Shared by the list, its counters, "mark all as read" and the search_articles
+ * tool so they all agree on scoping rules.
  *
  * `filter` is applied only when `applyFilter` is true; the counters need the
  * view without the Today/Unread toggle.
@@ -33,9 +63,16 @@ export function buildArticleWhere(
   scope: ArticleScope,
   applyFilter = true
 ): Prisma.ArticleWhereInput {
-  // Saved (read-it-later) articles live in the per-user system feed; every
-  // other view excludes it so saved items stay in their own bucket.
-  const feed: Prisma.FeedWhereInput = { userId, isSystem: !!scope.saved };
+  // Saved (read-it-later) articles live in the per-user system feed; legacy
+  // views exclude it unless `saved` is true. Tool search can opt into "all".
+  const feed: Prisma.FeedWhereInput = { userId };
+  if (scope.sourceScope === "articles") {
+    feed.isSystem = false;
+  } else if (scope.sourceScope === "saved") {
+    feed.isSystem = true;
+  } else if (scope.sourceScope === undefined) {
+    feed.isSystem = !!scope.saved;
+  }
 
   if (scope.categoryId === UNCATEGORIZED_ID) {
     feed.categories = { none: {} };
@@ -44,38 +81,69 @@ export function buildArticleWhere(
   }
 
   const where: Prisma.ArticleWhereInput = { feed };
+  const andClauses: Prisma.ArticleWhereInput[] = [];
 
   if (scope.feedId) where.feedId = scope.feedId;
   if (scope.tagId) where.tags = { some: { tagId: scope.tagId } };
 
   const search = scope.search?.trim();
   if (search) {
-    where.OR = [
-      { title: { contains: search, mode: "insensitive" } },
-      { content: { contains: search, mode: "insensitive" } },
-      { summary: { contains: search, mode: "insensitive" } },
-      { author: { contains: search, mode: "insensitive" } },
-      { feed: { title: { contains: search, mode: "insensitive" } } },
-    ];
+    where.OR = keywordMatchClause(search).OR;
+  }
+
+  if (scope.keywords && scope.keywords.length > 0) {
+    for (const raw of scope.keywords) {
+      const kw = raw.trim();
+      if (kw) andClauses.push(keywordMatchClause(kw));
+    }
+  }
+
+  if (scope.bookmarked === true) {
+    andClauses.push({ bookmarks: { some: { userId } } });
+  } else if (scope.bookmarked === false) {
+    andClauses.push({ bookmarks: { none: { userId } } });
+  }
+
+  if (scope.publishedFrom || scope.publishedTo) {
+    const dateRange: Prisma.DateTimeNullableFilter = {};
+    if (scope.publishedFrom) dateRange.gte = scope.publishedFrom;
+    if (scope.publishedTo) dateRange.lte = scope.publishedTo;
+    const createdRange: Prisma.DateTimeFilter = {};
+    if (scope.publishedFrom) createdRange.gte = scope.publishedFrom;
+    if (scope.publishedTo) createdRange.lte = scope.publishedTo;
+    andClauses.push({
+      OR: [
+        { publishedAt: dateRange },
+        { publishedAt: null, createdAt: createdRange },
+      ],
+    });
   }
 
   if (applyFilter) {
     if (scope.filter === "unread") {
       if (scope.readSince) {
-        where.AND = [
-          {
-            OR: [
-              { readArticles: { none: { userId } } },
-              { readArticles: { some: { userId, readAt: { gte: scope.readSince } } } },
-            ],
-          },
-        ];
+        andClauses.push({
+          OR: [
+            { readArticles: { none: { userId } } },
+            { readArticles: { some: { userId, readAt: { gte: scope.readSince } } } },
+          ],
+        });
       } else {
         where.readArticles = { none: { userId } };
       }
     } else if (scope.filter === "today") {
       where.publishedAt = todayRange(scope.tz);
     }
+
+    if (scope.readStatus === "read") {
+      andClauses.push({ readArticles: { some: { userId } } });
+    } else if (scope.readStatus === "unread") {
+      andClauses.push({ readArticles: { none: { userId } } });
+    }
+  }
+
+  if (andClauses.length > 0) {
+    where.AND = andClauses;
   }
 
   return where;

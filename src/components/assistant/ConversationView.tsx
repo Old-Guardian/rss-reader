@@ -47,12 +47,70 @@ const SERVER_POLL_MS = 2500;
 function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
   const parts: AssistantUIMessage["parts"] = [];
   if (Array.isArray(m.parts)) {
+    // Index tool results so tool calls render with their matched result (or
+    // as interrupted if the reply stopped/failed before the tool returned).
+    const resultsByCallId = new Map<string, Record<string, unknown>>();
+    for (const raw of m.parts) {
+      if (
+        raw &&
+        typeof raw === "object" &&
+        raw.type === "tool-result" &&
+        typeof raw.toolCallId === "string" &&
+        !resultsByCallId.has(raw.toolCallId)
+      ) {
+        resultsByCallId.set(raw.toolCallId, raw);
+      }
+    }
+
     for (const p of m.parts) {
+      if (!p || typeof p !== "object") continue;
       if (p.type === "text" && typeof p.text === "string") {
         parts.push({ type: "text", text: p.text });
       } else if (p.type === "reasoning" && typeof p.text === "string") {
-        parts.push({ type: "reasoning", text: p.text });
+        if (p.text.length > 0) {
+          parts.push({ type: "reasoning", text: p.text });
+        }
+      } else if (
+        p.type === "tool-call" &&
+        typeof p.toolCallId === "string" &&
+        typeof p.toolName === "string"
+      ) {
+        const result = resultsByCallId.get(p.toolCallId);
+        if (result) {
+          if (result.isError === true) {
+            parts.push({
+              type: "dynamic-tool",
+              toolName: p.toolName,
+              toolCallId: p.toolCallId,
+              state: "output-error",
+              input: p.input ?? {},
+              errorText:
+                typeof result.errorText === "string"
+                  ? result.errorText
+                  : "Tool execution failed.",
+            });
+          } else {
+            parts.push({
+              type: "dynamic-tool",
+              toolName: p.toolName,
+              toolCallId: p.toolCallId,
+              state: "output-available",
+              input: p.input ?? {},
+              output: result.output ?? null,
+            });
+          }
+        } else {
+          parts.push({
+            type: "dynamic-tool",
+            toolName: p.toolName,
+            toolCallId: p.toolCallId,
+            state: "output-error",
+            input: p.input ?? {},
+            errorText: "Interrupted before completion",
+          });
+        }
       }
+      // Unknown or invalid stored parts are ignored defensively.
     }
   }
 
@@ -63,14 +121,18 @@ function dtoToUIMessage(m: ConversationMessageDTO): AssistantUIMessage {
     metadata: {
       seq: m.seq,
       createdAt: m.createdAt,
+      estimatedTokens: m.estimatedTokens,
       modelId: m.modelId,
       modelLabel: m.modelLabel,
       effort: m.effort,
       omittedTurns: m.omittedTurns,
       truncatedItemIds: m.truncatedItemIds ?? [],
       inputTokens: m.inputTokens,
+      lastStepInputTokens: m.lastStepInputTokens ?? null,
       outputTokens: m.outputTokens,
       reasoningTokens: m.reasoningTokens,
+      toolStepLimitReached: Boolean(m.toolStepLimitReached),
+      budgetLimitReached: Boolean(m.budgetLimitReached),
       status: m.status,
       error: m.error,
     },
@@ -673,8 +735,10 @@ export function ConversationView({
         role: m.role === "assistant" ? "assistant" : "user",
         status: m.metadata?.status,
         parts: m.parts,
+        estimatedTokens: m.metadata?.estimatedTokens,
         modelId: m.metadata?.modelId ?? null,
         inputTokens: m.metadata?.inputTokens ?? null,
+        lastStepInputTokens: m.metadata?.lastStepInputTokens ?? null,
         omittedTurns: m.metadata?.omittedTurns ?? 0,
         truncatedItemIds: m.metadata?.truncatedItemIds ?? [],
         createdAt: m.metadata?.createdAt ?? new Date(0).toISOString(),
@@ -689,7 +753,9 @@ export function ConversationView({
 
   const meterEstimate = useMemo(() => {
     if (!selectedModel) return null;
-    const instructions = buildConversationInstructions("en");
+    const instructions = buildConversationInstructions("en", new Date(), {
+      toolsEnabled: selectedModel.supportsTools,
+    });
     const activePending = editingMessageId
       ? editNewAttachments
       : pendingAttachments;
@@ -1478,6 +1544,13 @@ export function ConversationView({
 
       {/* Input area */}
       <div className="border-t border-border bg-background p-3">
+        {selectedModel && !selectedModel.supportsTools && (
+          <p className="mb-2 flex items-center gap-1.5 rounded-md bg-muted/60 px-2.5 py-1 text-[11px] text-muted-foreground">
+            <AlertTriangle size={11} className="shrink-0" aria-hidden />
+            This model does not support tools — chat only.
+          </p>
+        )}
+
         {!isEditing && currentArticle && !isArticleAttached && (
           <button
             type="button"

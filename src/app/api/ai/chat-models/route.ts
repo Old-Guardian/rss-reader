@@ -33,6 +33,7 @@ export async function GET(): Promise<NextResponse> {
               effortValues: m.effortValues,
               defaultEffort: m.defaultEffort,
               maxOutput: m.maxOutput,
+              supportsTools: m.supportsTools,
               effectiveKind: effectiveProviderKind(p.kind, p.source, p.baseUrl),
             })),
           })),

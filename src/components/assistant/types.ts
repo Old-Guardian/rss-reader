@@ -40,6 +40,7 @@ export interface ConversationSummaryDTO {
 }
 
 export interface AssistantMessageMetadata {
+  estimatedTokens?: number;
   seq?: number;
   createdAt?: string;
   modelId?: string | null;
@@ -48,8 +49,11 @@ export interface AssistantMessageMetadata {
   omittedTurns?: number;
   truncatedItemIds?: string[];
   inputTokens?: number | null;
+  lastStepInputTokens?: number | null;
   outputTokens?: number | null;
   reasoningTokens?: number | null;
+  toolStepLimitReached?: boolean;
+  budgetLimitReached?: boolean;
   status?: "streaming" | "complete" | "stopped" | "error";
   error?: string | null;
 }
@@ -60,17 +64,21 @@ export interface ConversationMessageDTO {
   id: string;
   seq: number;
   role: "user" | "assistant";
-  parts: Array<{ type: string; text?: string }>;
+  parts: Array<Record<string, unknown>>;
+  estimatedTokens?: number;
   status: "streaming" | "complete" | "stopped" | "error";
   error: string | null;
   modelId: string | null;
   modelLabel: string | null;
   effort: string | null;
   inputTokens: number | null;
+  lastStepInputTokens?: number | null;
   outputTokens: number | null;
   reasoningTokens: number | null;
   omittedTurns: number;
   truncatedItemIds: string[];
+  toolStepLimitReached?: boolean;
+  budgetLimitReached?: boolean;
   createdAt: string;
 }
 
@@ -128,6 +136,7 @@ export interface ChatModelDTO {
   effortValues: string[];
   defaultEffort: string;
   maxOutput: number | null;
+  supportsTools: boolean;
   effectiveKind: ProviderKind;
 }
 

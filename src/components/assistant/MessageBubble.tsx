@@ -1,5 +1,6 @@
 "use client";
 
+import { useCallback, type MouseEvent } from "react";
 import {
   AlertTriangle,
   ChevronRight,
@@ -15,6 +16,11 @@ import {
   type EffortLevel,
 } from "@/lib/ai/effort";
 import { renderMarkdown } from "./markdown";
+import {
+  ToolStepCard,
+  extractToolPartView,
+  useOpenInAppArticle,
+} from "./ToolStepCard";
 import type {
   AssistantUIMessage,
   ContextItemDTO,
@@ -72,7 +78,26 @@ export function MessageBubble({
   onEdit?: () => void;
   onRegenerate?: () => void;
 }) {
+  const openInAppArticle = useOpenInAppArticle();
   const meta = message.metadata;
+
+  const handleMarkdownClick = useCallback(
+    (e: MouseEvent<HTMLDivElement>) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest("a");
+      if (!anchor) return;
+      const href = anchor.getAttribute("href");
+      if (!href) return;
+      if (href.startsWith("/feeds?") || href === "/feeds") {
+        e.preventDefault();
+        openInAppArticle(href);
+      }
+    },
+    [openInAppArticle]
+  );
 
   if (message.role === "user") {
     const text = message.parts
@@ -112,14 +137,20 @@ export function MessageBubble({
     );
   }
 
-  const reasoningText = message.parts
+  const reasoningParts = message.parts
     .filter((p) => p.type === "reasoning")
     .map((p) => ("text" in p && typeof p.text === "string" ? p.text : ""))
-    .join("");
+    .filter((t) => t.length > 0);
+  const reasoningText = reasoningParts.join("\n\n");
+
   const answerText = message.parts
     .filter((p): p is { type: "text"; text: string } => p.type === "text")
     .map((p) => p.text)
-    .join("");
+    .join("\n\n");
+
+  const toolViews = message.parts
+    .map(extractToolPartView)
+    .filter((v): v is NonNullable<typeof v> => v !== null);
 
   const hasTokens =
     meta?.inputTokens != null ||
@@ -154,8 +185,17 @@ export function MessageBubble({
         </details>
       )}
 
+      {toolViews.length > 0 && (
+        <div className="space-y-1">
+          {toolViews.map((view) => (
+            <ToolStepCard key={view.toolCallId} view={view} />
+          ))}
+        </div>
+      )}
+
       {answerText && (
         <div
+          onClick={handleMarkdownClick}
           className="text-[13.5px] leading-relaxed text-foreground/90
             [&_h1]:mb-1.5 [&_h1]:mt-3 [&_h1]:text-sm [&_h1]:font-bold [&_h1]:text-foreground
             [&_h2]:mb-1.5 [&_h2]:mt-3 [&_h2]:text-sm [&_h2]:font-bold [&_h2]:text-foreground
@@ -168,6 +208,20 @@ export function MessageBubble({
             [&_blockquote]:border-l-2 [&_blockquote]:border-primary/40 [&_blockquote]:pl-3 [&_blockquote]:italic"
           dangerouslySetInnerHTML={{ __html: renderMarkdown(answerText) }}
         />
+      )}
+
+      {meta?.toolStepLimitReached && (
+        <p className="inline-flex items-center gap-1 rounded bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-400">
+          <AlertTriangle size={11} className="shrink-0" aria-hidden />
+          Tool step limit reached
+        </p>
+      )}
+
+      {meta?.budgetLimitReached && !meta?.toolStepLimitReached && (
+        <p className="inline-flex items-center gap-1 rounded bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-400">
+          <AlertTriangle size={11} className="shrink-0" aria-hidden />
+          Context budget reached — stopped calling tools
+        </p>
       )}
 
       {meta?.status === "stopped" && (
@@ -183,12 +237,15 @@ export function MessageBubble({
         </div>
       )}
 
-      {meta?.status === "streaming" && !answerText && !reasoningText && (
-        <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Loader2 size={12} className="animate-spin text-primary" aria-hidden />
-          Generating…
-        </div>
-      )}
+      {meta?.status === "streaming" &&
+        !answerText &&
+        !reasoningText &&
+        toolViews.length === 0 && (
+          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <Loader2 size={12} className="animate-spin text-primary" aria-hidden />
+            Generating…
+          </div>
+        )}
 
       {(meta?.modelLabel || effortText || hasTokens || onRegenerate) && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
