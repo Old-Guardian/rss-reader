@@ -4,7 +4,9 @@ import { useCallback } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
+  Bell,
   BookOpen,
+  Bookmark,
   ChevronRight,
   FolderOpen,
   Highlighter,
@@ -15,6 +17,8 @@ import {
   Wrench,
 } from "lucide-react";
 import { useAssistant } from "./AssistantProvider";
+import { ApprovalCard } from "./ApprovalCard";
+import type { ConversationApprovalDTO } from "./types";
 
 export interface ToolPartView {
   toolCallId: string;
@@ -68,6 +72,18 @@ function getToolMeta(toolName: string): {
       return { label: "List tags", Icon: Tag };
     case "list_highlights":
       return { label: "List highlights", Icon: Highlighter };
+    case "fetch_url":
+      return { label: "Fetch URL", Icon: Wrench };
+    case "tag_articles":
+      return { label: "Tag articles", Icon: Tag };
+    case "bookmark_articles":
+      return { label: "Bookmark articles", Icon: Bookmark };
+    case "mark_articles_read":
+      return { label: "Mark articles read", Icon: Bookmark };
+    case "subscribe_feed":
+      return { label: "Subscribe to feed", Icon: Rss };
+    case "create_alert_rule":
+      return { label: "Create alert rule", Icon: Bell };
     default:
       return { label: toolName, Icon: Wrench };
   }
@@ -149,6 +165,22 @@ function summarizeOutputBadge(
       isError: false,
     };
   }
+  if (toolName === "fetch_url") {
+    const url = typeof rec.url === "string" ? rec.url : "";
+    const host = (() => {
+      try {
+        return new URL(url).host;
+      } catch {
+        return url;
+      }
+    })();
+    const feeds =
+      Array.isArray(rec.feedUrls) && rec.feedUrls.length > 0
+        ? ` · ${rec.feedUrls.length} feed${rec.feedUrls.length === 1 ? "" : "s"}`
+        : "";
+    const more = rec.hasMore === true ? " · more" : "";
+    return { text: `${host || "Fetched"}${feeds}${more}`, isError: false };
+  }
   if (toolName === "list_feeds" && Array.isArray(rec.feeds)) {
     return { text: `${rec.feeds.length} feeds`, isError: false };
   }
@@ -194,7 +226,22 @@ export function useOpenInAppArticle(): (href: string) => void {
   );
 }
 
-export function ToolStepCard({ view }: { view: ToolPartView }) {
+export function ToolStepCard({
+  view,
+  approval,
+  onAnswer,
+  disabled,
+  answering,
+}: {
+  view: ToolPartView;
+  approval?: ConversationApprovalDTO;
+  onAnswer?: (
+    approval: ConversationApprovalDTO,
+    decision: "approve" | "reject" | "allow"
+  ) => void;
+  disabled?: boolean;
+  answering?: boolean;
+}) {
   const openInAppArticle = useOpenInAppArticle();
   const { label, Icon } = getToolMeta(view.toolName);
   const inputSummary = summarizeInput(view.toolName, view.input);
@@ -206,6 +253,26 @@ export function ToolStepCard({ view }: { view: ToolPartView }) {
     view.output,
     view.errorText
   );
+
+  const preparing = !approval && view.state === "approval-requested";
+  // An approved fetch has a result worth reading: show it like any other step.
+  const fetched = view.toolName === "fetch_url" && approval?.status === "done";
+  const showApprovalCard =
+    (Boolean(approval && !approval.auto) && !fetched) || preparing;
+  if (showApprovalCard) {
+    return (
+      <ApprovalCard
+        toolName={view.toolName}
+        approval={approval?.auto ? undefined : approval}
+        preparing={preparing}
+        disabled={Boolean(disabled)}
+        answering={Boolean(answering)}
+        onAnswer={(decision) => {
+          if (approval) onAnswer?.(approval, decision);
+        }}
+      />
+    );
+  }
 
   const outputRec =
     view.output && typeof view.output === "object" && !Array.isArray(view.output)
@@ -379,6 +446,63 @@ export function ToolStepCard({ view }: { view: ToolPartView }) {
           </div>
         )}
 
+        {!outputError && view.toolName === "fetch_url" && outputRec && (
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              {typeof outputRec.title === "string" && outputRec.title && (
+                <span className="min-w-0 break-words font-medium text-foreground">
+                  {outputRec.title}
+                </span>
+              )}
+              {typeof outputRec.totalChars === "number" && (
+                <span className="text-[10px]">
+                  chars {String(outputRec.offset ?? 0)}–
+                  {String(
+                    (typeof outputRec.offset === "number"
+                      ? outputRec.offset
+                      : 0) +
+                      (typeof outputRec.returnedChars === "number"
+                        ? outputRec.returnedChars
+                        : 0)
+                  )}{" "}
+                  / {outputRec.totalChars}
+                  {outputRec.hasMore === true
+                    ? ` (next offset ${String(outputRec.nextOffset ?? "")})`
+                    : ""}
+                </span>
+              )}
+            </div>
+            {typeof outputRec.url === "string" && (
+              <p className="break-all whitespace-pre-wrap font-mono text-[10px] text-muted-foreground">
+                {outputRec.url}
+              </p>
+            )}
+            {Array.isArray(outputRec.feedUrls) && outputRec.feedUrls.length > 0 && (
+              <ul className="space-y-0.5">
+                {outputRec.feedUrls.map((raw, idx) => (
+                  <li
+                    key={idx}
+                    className="break-all whitespace-pre-wrap text-[10px] text-primary"
+                  >
+                    {String(raw)}
+                  </li>
+                ))}
+              </ul>
+            )}
+            {(typeof outputRec.excerpt === "string" ||
+              typeof outputRec.content === "string") && (
+              <p className="line-clamp-3 whitespace-pre-wrap text-[10.5px] leading-relaxed text-muted-foreground">
+                {typeof outputRec.excerpt === "string"
+                  ? outputRec.excerpt
+                  : String(outputRec.content)
+                      .replace(/<\/?fetched_content[^>]*>/gi, "")
+                      .trim()
+                      .slice(0, 400)}
+              </p>
+            )}
+          </div>
+        )}
+
         {!outputError &&
           view.toolName === "list_feeds" &&
           Array.isArray(outputRec?.feeds) && (
@@ -484,6 +608,7 @@ export function ToolStepCard({ view }: { view: ToolPartView }) {
           ![
             "search_articles",
             "read_article",
+            "fetch_url",
             "list_feeds",
             "list_categories",
             "list_tags",

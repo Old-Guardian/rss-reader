@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
+import { createNotificationRule, LibraryActionError } from "@/lib/library-actions";
 
 const createSchema = z.object({
   name: z.string().min(1).max(100),
@@ -39,26 +40,15 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const body = await req.json();
     const parsed = createSchema.parse(body);
 
-    const count = await prisma.notificationRule.count({ where: { userId: session.user.id } });
-    if (count >= 50) {
-      return NextResponse.json({ error: "Maximum 50 rules allowed" }, { status: 400 });
-    }
-
-    const rule = await prisma.notificationRule.create({
-      data: {
-        userId: session.user.id,
-        name: parsed.name,
-        keywords: parsed.keywords,
-        notifyTelegram: parsed.notifyTelegram ?? true,
-        actions: parsed.actions ?? [],
-        tagName: parsed.actions?.includes("tag") ? parsed.tagName ?? null : null,
-      },
-    });
+    const rule = await createNotificationRule(session.user.id, parsed);
 
     return NextResponse.json({ data: rule }, { status: 201 });
   } catch (error) {
     if (error instanceof z.ZodError) {
       return NextResponse.json({ error: error.issues[0].message }, { status: 400 });
+    }
+    if (error instanceof LibraryActionError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
     }
     console.error("Failed to create notification rule:", error);
     return NextResponse.json({ error: "Failed to create rule" }, { status: 500 });

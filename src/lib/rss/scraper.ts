@@ -185,6 +185,19 @@ export async function scrapeArticle(url: string): Promise<ScrapedArticle | null>
   }
 }
 
+/**
+ * Extract the readable article-content HTML fragment from already fetched
+ * HTML (shared by scrapeFullText and the assistant's fetch_url tool).
+ */
+export function extractReadableHtmlFromHtml(html: string): string | null {
+  if (!html) return null;
+  const $ = cheerio.load(html);
+  for (const sel of REMOVE_SELECTORS) {
+    $(sel).remove();
+  }
+  return findBestContentBlock($);
+}
+
 export async function scrapeFullText(url: string): Promise<string | null> {
   const validation = validateFeedUrl(url);
   if (!validation.valid) return null;
@@ -205,15 +218,7 @@ export async function scrapeFullText(url: string): Promise<string | null> {
       return null;
     }
 
-    const $ = cheerio.load(html);
-
-    for (const sel of REMOVE_SELECTORS) {
-      $(sel).remove();
-    }
-
-    const content = findBestContentBlock($);
-
-    return content;
+    return extractReadableHtmlFromHtml(html);
   } catch {
     return null;
   }

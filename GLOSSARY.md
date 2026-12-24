@@ -43,7 +43,7 @@ A named configuration a conversation runs as: its own instructions, default mode
 _Avoid_: Bot, persona, assistant profile
 
 **Action**:
-A tool call that changes the library, such as tagging, bookmarking or subscribing. An action runs only after the user approves it. Reversible changes to an article's state (removing a tag, unbookmarking, marking unread) are actions; nothing an action does deletes articles, feeds, tags, highlights or rules.
+A tool call that changes the library, such as tagging, bookmarking, subscribing to a feed or creating a notification-only alert rule. An action runs only after the user approves it (article-state actions may be allowed for the rest of a conversation). Reversible changes to an article's state (removing a tag, unbookmarking, marking unread) are actions; nothing an action does deletes articles, feeds, tags, highlights or rules.
 _Avoid_: Write tool, command, operation
 
 **Approval**:

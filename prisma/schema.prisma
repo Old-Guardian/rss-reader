@@ -445,6 +445,7 @@ model Conversation {
   id            String   @id // client-generated (useChat id), ownership verified server-side
   userId        String
   title         String?
+  allowedTools  String[] @default([]) // tools allowed for the rest of this conversation (article-state actions only)
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
   lastMessageAt DateTime @default(now())
@@ -453,6 +454,7 @@ model Conversation {
   messages     ConversationMessage[]
   contextItems ConversationContextItem[]
   compactions  ConversationCompaction[]
+  toolApprovals ConversationToolApproval[]
 
   @@index([userId, lastMessageAt])
 }
@@ -463,8 +465,9 @@ model ConversationMessage {
   seq             Int
   role            String   // "user" | "assistant"
   parts           Json     // AI SDK UIMessage parts
-  status          String   @default("complete") // "streaming" | "complete" | "stopped" | "error"
+  status          String   @default("complete") // "streaming" | "awaiting_approval" | "complete" | "stopped" | "error"
   error           String?
+  streamingStartedAt DateTime? // current generation segment start; falls back to createdAt for legacy rows
   modelId         String?  // AIModel.id, set null on model delete
   modelLabel      String?  // "<provider name> / <model ID>" snapshot for display
   effort          String?
@@ -482,8 +485,32 @@ model ConversationMessage {
   model        AIModel?                  @relation(fields: [modelId], references: [id], onDelete: SetNull)
   contextItems ConversationContextItem[]
   compactions  ConversationCompaction[]
+  toolApprovals ConversationToolApproval[]
 
   @@unique([conversationId, seq])
+}
+
+model ConversationToolApproval {
+  id             String   @id @default(cuid())
+  conversationId String
+  messageId      String
+  toolCallId     String
+  toolName       String
+  input          Json
+  preview        Json
+  order          Int
+  status         String   @default("pending") // "pending" | "executing" | "done" | "failed" | "rejected" | "unknown"
+  result         Json?
+  error          String?
+  createdAt      DateTime @default(now())
+  answeredAt     DateTime? // null for pending requests and actions run automatically under a conversation allowance
+
+  conversation Conversation        @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  message      ConversationMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, toolCallId])
+  @@index([conversationId])
+  @@index([messageId, status])
 }
 
 model ConversationContextItem {

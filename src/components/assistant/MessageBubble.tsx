@@ -24,6 +24,7 @@ import {
 import type {
   AssistantUIMessage,
   ContextItemDTO,
+  ConversationApprovalDTO,
 } from "./types";
 
 function ContextItemBadge({
@@ -69,6 +70,9 @@ export function MessageBubble({
   disabled,
   onEdit,
   onRegenerate,
+  onAnswerApproval,
+  approvalDisabled,
+  answeringApprovalId,
 }: {
   message: AssistantUIMessage;
   reasoningStyle: string | null;
@@ -77,6 +81,12 @@ export function MessageBubble({
   disabled?: boolean;
   onEdit?: () => void;
   onRegenerate?: () => void;
+  onAnswerApproval?: (
+    approval: ConversationApprovalDTO,
+    decision: "approve" | "reject" | "allow"
+  ) => void;
+  approvalDisabled?: boolean;
+  answeringApprovalId?: string | null;
 }) {
   const openInAppArticle = useOpenInAppArticle();
   const meta = message.metadata;
@@ -151,6 +161,9 @@ export function MessageBubble({
   const toolViews = message.parts
     .map(extractToolPartView)
     .filter((v): v is NonNullable<typeof v> => v !== null);
+  const approvalsByCallId = new Map<string, ConversationApprovalDTO>(
+    (meta?.approvals ?? []).map((a) => [a.toolCallId, a])
+  );
 
   const hasTokens =
     meta?.inputTokens != null ||
@@ -188,7 +201,14 @@ export function MessageBubble({
       {toolViews.length > 0 && (
         <div className="space-y-1">
           {toolViews.map((view) => (
-            <ToolStepCard key={view.toolCallId} view={view} />
+            <ToolStepCard
+              key={view.toolCallId}
+              view={view}
+              approval={approvalsByCallId.get(view.toolCallId)}
+              onAnswer={onAnswerApproval}
+              disabled={approvalDisabled}
+              answering={answeringApprovalId === approvalsByCallId.get(view.toolCallId)?.id}
+            />
           ))}
         </div>
       )}
@@ -227,6 +247,12 @@ export function MessageBubble({
       {meta?.status === "stopped" && (
         <span className="inline-flex items-center rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
           Stopped
+        </span>
+      )}
+
+      {meta?.status === "awaiting_approval" && (
+        <span className="inline-flex items-center rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
+          Waiting for approval
         </span>
       )}
 

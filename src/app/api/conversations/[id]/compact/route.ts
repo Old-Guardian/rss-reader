@@ -14,6 +14,7 @@ import {
   selectEffectiveCompaction,
 } from "@/lib/ai/conversation/budget";
 import { runCompaction } from "@/lib/ai/conversation/compaction";
+import { recoverConversation } from "@/lib/ai/conversation/recovery";
 
 const compactRequestSchema = z.object({
   modelId: z.string().trim().min(1).max(128).optional(),
@@ -67,6 +68,8 @@ export async function POST(
     return NextResponse.json({ error: "Conversation not found" }, { status: 404 });
   }
 
+  await recoverConversation(conv.id);
+
   // Share the same active registration as chat generation so sends and
   // compactions cannot overlap and stop can cancel manual compaction.
   const controller = registerActiveGeneration(conv.id, {
@@ -106,6 +109,13 @@ export async function POST(
         },
       }),
     ]);
+
+    if (messages.some((m) => m.status === "awaiting_approval")) {
+      return NextResponse.json(
+        { error: "Cannot compact while a reply is waiting for approval." },
+        { status: 409 }
+      );
+    }
 
     let resolved;
     try {

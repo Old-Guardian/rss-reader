@@ -158,20 +158,18 @@ export async function previewFeed(url: string): Promise<ParsedFeed & { itemCount
   };
 }
 
-export async function discoverFeedUrls(url: string): Promise<string[]> {
+/**
+ * Extract RSS/Atom/JSON feed link addresses from already fetched HTML.
+ * Resolves relative hrefs against `baseUrl`.
+ */
+export function extractFeedUrlsFromHtml(html: string, baseUrl: string | URL): string[] {
   try {
-    const { text: html } = await safeFetchText(url, {
-      timeoutMs: 10000,
-      headers: { "User-Agent": "Feed2040/1.0 RSS Reader" },
-    });
-
     // Match <link> tags with rel="alternate" and RSS/Atom types
-    const linkPattern =
-      /<link[^>]+rel=["']alternate["'][^>]*>/gi;
+    const linkPattern = /<link[^>]+rel=["']alternate["'][^>]*>/gi;
     const matches = html.match(linkPattern) || [];
 
     const feedUrls: string[] = [];
-    const baseUrl = new URL(url);
+    const base = baseUrl instanceof URL ? baseUrl : new URL(baseUrl);
 
     for (const tag of matches) {
       // Check for RSS or Atom type
@@ -195,7 +193,14 @@ export async function discoverFeedUrls(url: string): Promise<string[]> {
 
       // Resolve relative URLs
       try {
-        const resolved = new URL(href, baseUrl).toString();
+        const resolvedUrl = new URL(href, base);
+        if (
+          resolvedUrl.protocol !== "http:" &&
+          resolvedUrl.protocol !== "https:"
+        ) {
+          continue;
+        }
+        const resolved = resolvedUrl.toString();
         if (!feedUrls.includes(resolved)) {
           feedUrls.push(resolved);
         }
@@ -207,6 +212,18 @@ export async function discoverFeedUrls(url: string): Promise<string[]> {
     }
 
     return feedUrls;
+  } catch {
+    return [];
+  }
+}
+
+export async function discoverFeedUrls(url: string): Promise<string[]> {
+  try {
+    const { text: html } = await safeFetchText(url, {
+      timeoutMs: 10000,
+      headers: { "User-Agent": "Feed2040/1.0 RSS Reader" },
+    });
+    return extractFeedUrlsFromHtml(html, url);
   } catch {
     return [];
   }

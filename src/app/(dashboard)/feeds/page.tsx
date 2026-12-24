@@ -139,6 +139,24 @@ function FeedsContent() {
     setReloadKey((k) => k + 1);
   }, []);
 
+  // Refresh the visible article list after an assistant action. Not on
+  // "feed:read-changed": opening an article fires that, and a reload then would
+  // drop the article just read out of the Unread view.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onLibraryChanged = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        setReloadKey((k) => k + 1);
+      }, 700);
+    };
+    window.addEventListener("assistant:library-changed", onLibraryChanged);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener("assistant:library-changed", onLibraryChanged);
+    };
+  }, []);
+
   const fetchArticles = useCallback(
     async (p: number, q: string, filter: "" | "today" | "unread" = "") => {
       const reqId = ++requestIdRef.current;
