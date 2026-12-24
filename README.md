@@ -6,11 +6,17 @@
   <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" />
 </p>
 
-# Feed2040
+# rss-reader
+
+<p align="center">
+  <strong>English</strong> | <a href="README_CN.md">简体中文</a>
+</p>
 
 **A self-hosted, AI-powered RSS reader with daily briefings, translation, Telegram delivery and a fast three-panel interface.**
 
-Feed2040 collects your feeds, summarizes and ranks articles with OpenAI, Anthropic, or any OpenAI-compatible model, writes a daily briefing, includes a multi-turn reading assistant, and sends alerts and briefings to Telegram or your browser — all on your own server.
+Built on [Feed2040](https://github.com/0xhav0c/Feed2040), `rss-reader` collects your feeds, summarizes and ranks articles with OpenAI, Anthropic, or any OpenAI-compatible model, writes daily briefings, includes a tool-using multi-turn reading assistant, and sends alerts and briefings to Telegram or your browser — all on your own server.
+
+> Chinese documentation (installation, deployment, and architecture): [Wiki](https://github.com/Old-Guardian/rss-reader/wiki)
 
 ---
 
@@ -27,7 +33,10 @@ Feed2040 collects your feeds, summarizes and ranks articles with OpenAI, Anthrop
 - **Keyboard first** — ⌘K / Ctrl+K command palette and single-key shortcuts.
 
 **AI** (OpenAI, Anthropic, or any OpenAI-compatible API: Ollama, OpenRouter, LiteLLM, …)
-- **Global assistant sidebar** — multi-turn, streaming conversations (`i` shortcut or toolbar button; full-screen drawer on mobile) that remember context across articles and keep generating even if you close the tab.
+- **Global assistant sidebar** — multi-turn, streaming conversations (`i` shortcut or toolbar button; full-screen drawer on mobile) that persist across reloads and keep generating even if you close the tab.
+- **Assistant tools & approvals** — read-only library tools (search/read articles, list feeds/categories/tags/highlights), restricted `fetch_url` (auto-approved only for exact known URLs), and action tools (tag, bookmark, mark read/unread, subscribe feed, create notification-only alert rules) behind explicit user approval cards. No delete tools.
+- **Custom agents & instructions** — create custom agents with their own prompts, default model/reasoning effort, tool allow lists, and starter prompts, alongside global conversation custom instructions.
+- **Context management** — attach up to 10 article snapshots per message with `@`, track context usage, compact older turns automatically or manually, and edit or regenerate messages.
 - **Preset commands** — pick reusable prompts with `/` in the assistant composer, edit them before sending, and manage your own commands in Settings. Agents can also offer starter prompts on the empty page.
 - **Summaries & translation fallback** — summarize articles and translate when free translation is unavailable.
 - **Daily briefings** — scheduled, importance-ranked briefings, optionally limited to certain categories.
@@ -43,7 +52,7 @@ Feed2040 collects your feeds, summarizes and ranks articles with OpenAI, Anthrop
 - **Import & export** — OPML in and out, JSON backup, Markdown export of highlights.
 - **Reader apps** — sync with Reeder, Readrops, Fluent Reader, Read You and other Fever-API clients.
 - **Housekeeping** — feed health with retry, automatic article retention, overview of reading stats.
-- **Multi-user** — each user has their own feeds, AI key and Telegram bot; admins manage accounts and sign-ups.
+- **Multi-user** — each user has their own feeds, AI providers/keys and Telegram bot; admins manage accounts and sign-ups.
 - **Dark & light themes**, responsive layout with a mobile tab bar, deploy with a single `docker compose up`.
 
 ---
@@ -84,8 +93,8 @@ Feed2040 collects your feeds, summarizes and ranks articles with OpenAI, Anthrop
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/0xhav0c/Feed2040.git
-cd Feed2040
+git clone https://github.com/Old-Guardian/rss-reader.git
+cd rss-reader
 ```
 
 ### 2. Configure environment
@@ -108,7 +117,7 @@ openssl rand -hex 24      # → CRON_SECRET
 docker compose up -d
 ```
 
-That's it. Open [http://localhost:3000](http://localhost:3000) and create your account.
+That's it. Open [http://localhost:3000](http://localhost:3000) — on first launch, visit [http://localhost:3000/setup](http://localhost:3000/setup) to create your admin account.
 
 ---
 
@@ -131,9 +140,9 @@ That's it. Open [http://localhost:3000](http://localhost:3000) and create your a
 
 ### AI & Telegram
 
-No environment variables needed: after signing in, set them up in the app under **Settings → AI** (providers, enabled models, per-task defaults and language) and **Settings → Notifications** (Telegram bot).
+No environment variables needed: after signing in, set them up in the app under **Settings → AI provider** (providers, enabled models, task defaults, agents, preset commands, custom instructions and language) and **Settings → Notifications** (Telegram bot).
 
-If the server sets `OPENAI_API_KEY` / `OPENAI_BASE_URL` or `ANTHROPIC_API_KEY`, it appears automatically as a read-only **Server default** provider whose models each user can enable. When `OPENAI_BASE_URL` points at a non-OpenAI endpoint, the server default OpenAI provider uses the OpenAI-compatible chat completions API instead of the Responses API.
+If the server sets `OPENAI_API_KEY` / `OPENAI_BASE_URL` or `ANTHROPIC_API_KEY`, it appears automatically as a read-only **Server default** provider whose models each user can enable. When `OPENAI_BASE_URL` points at a non-OpenAI endpoint, the server default OpenAI provider uses the OpenAI-compatible chat completions API instead of the Responses API. With Docker Compose, `docker-compose.yml` does not pass these variables to the `app` container automatically — add them under `app.environment` (putting them in `.env` alone has no effect).
 
 > **Multi-user:** Each user manages their own providers, API keys, task defaults, conversations, and Telegram bot.
 
@@ -141,7 +150,7 @@ If the server sets `OPENAI_API_KEY` / `OPENAI_BASE_URL` or `ANTHROPIC_API_KEY`, 
 
 ## AI Providers
 
-Feed2040 uses the Vercel AI SDK and supports **OpenAI** (Responses API), **Anthropic** (native), and any **OpenAI-compatible** endpoint. Set them up under **Settings → AI**:
+`rss-reader` uses the Vercel AI SDK and supports **OpenAI** (Responses API), **Anthropic** (native), and any **OpenAI-compatible** endpoint. Set them up under **Settings → AI provider**:
 
 1. Click **Add provider**, choose a type, enter a base URL (required for OpenAI-compatible endpoints) and an optional API key.
 2. Open **Models** to pick from the provider's list or add a model ID manually. Context length, max output, reasoning support, and tool support are filled in from the models.dev catalog and can be overridden per model.
@@ -151,16 +160,16 @@ Feed2040 uses the Vercel AI SDK and supports **OpenAI** (Responses API), **Anthr
 |----------|------|----------|-------|
 | **OpenAI** | OpenAI | `https://api.openai.com/v1` | Uses Responses API |
 | **Anthropic** | Anthropic | `https://api.anthropic.com` | Native Messages API |
-| **Ollama** (local) | OpenAI compatible | `http://<ollama-host>:11434/v1` | Free, runs on your hardware; no API key needed |
+| **Ollama** (local) | OpenAI compatible | `http://host.docker.internal:11434/v1` | Free, runs on your hardware; no API key needed |
 | **OpenRouter, LiteLLM, other proxies** | OpenAI compatible | the proxy's `/v1` URL | Access many models through one key |
 
 ### Using Ollama (local AI)
 
 1. Install [Ollama](https://ollama.ai) and pull a model: `ollama pull gemma3:12b`
-2. In **Settings → AI**, add an **OpenAI compatible** provider with endpoint `http://<your-host-ip>:11434/v1` (no API key required)
+2. In **Settings → AI provider**, add an **OpenAI compatible** provider with endpoint `http://host.docker.internal:11434/v1` (no API key required)
 3. Open **Models**, enable `gemma3:12b` (set its context length manually if it isn't in the catalog), and press **Test**
 
-> **Docker users:** the app runs in a container, so use the host's LAN IP rather than `localhost`.
+> **Docker users:** `docker-compose.yml` maps `host.docker.internal` to the host gateway. Do not use `localhost` or a LAN IP — SSRF protection rejects them. If the container still cannot connect, make sure Ollama listens beyond `127.0.0.1` (`OLLAMA_HOST=0.0.0.0`) and restrict external access with a firewall.
 
 ---
 
@@ -205,19 +214,19 @@ Bot commands: `/digest` (briefing now), `/status`, `/stop` (unlink), `/help`.
 ┌────────────────────────────────────────────────┐
 │                  Docker Compose                 │
 ├──────────┬──────────────┬──────────────────────┤
-│ PostgreSQL│    Redis     │    Next.js App       │
-│   :5432   │    :6379     │      :3000           │
-│           │              │                      │
-│  Articles │  Cache       │  ┌─ App Router       │
-│  Feeds    │  Rate limits │  ├─ API Routes       │
-│  Users    │              │  ├─ Cron Worker       │
-│  Digests  │  Locks       │  └─ Telegram Poller   │
+│PostgreSQL│    Redis     │    Next.js App       │
+│(internal)│  (internal)  │      :3000           │
+│          │              │                      │
+│ Articles │  Cache       │  ┌─ App Router       │
+│ Feeds    │  Rate limits │  ├─ API Routes       │
+│ Users    │              │  ├─ Cron Worker      │
+│ Digests  │  Locks       │  └─ Telegram Poller  │
 └──────────┴──────────────┴──────────────────────┘
                                     │
-                          ┌─────────┼──────────────┐
-                          ▼         ▼              ▼
-                       Ollama    OpenAI    OpenAI-compatible
-                       (local)   (cloud)   proxy (LiteLLM, …)
+                   ┌──────────┬─────┴────┬──────────────────┐
+                   ▼          ▼          ▼                  ▼
+                Ollama     OpenAI    Anthropic    OpenAI-compatible
+                (local)    (cloud)    (cloud)     proxy (LiteLLM, …)
 ```
 
 ### Tech Stack
@@ -245,6 +254,8 @@ node --env-file=.env scripts/migrate.js   # apply database migrations
 npm run dev
 ```
 
+> `npm run dev` does not start the background workers. To test scheduled refreshes or Telegram polling locally, run `node --env-file=.env scripts/cron-refresh.js` or `node --env-file=.env scripts/telegram-poll.js` in separate terminals.
+
 ### Available Commands
 
 | Command | Description |
@@ -266,6 +277,7 @@ src/
 │   │   ├── bookmarks/   # Library: bookmarks and saved links
 │   │   ├── categories/  # Category management
 │   │   ├── dashboard/   # Overview and stats
+│   │   ├── search/      # Full-text search
 │   │   └── settings/    # Settings sections
 │   └── api/             # API routes
 ├── components/
@@ -275,10 +287,11 @@ src/
 │   ├── settings/        # Settings sections
 │   └── ui/              # shadcn/ui components
 ├── lib/
-│   ├── ai/              # Provider registry, effort mapping, catalog, conversations, summaries, briefings
+│   ├── ai/              # Provider registry, effort mapping, catalog, conversations, tools, agents, preset commands, summaries, briefings
 │   ├── rss/             # Fetching, parsing, alerts
 │   ├── telegram/        # Bot, digest builder
-│   └── hooks/           # Custom React hooks
+│   ├── hooks/           # Custom React hooks
+│   └── library-actions.ts # Shared write actions for routes and assistant tools
 └── types/               # TypeScript definitions
 ```
 
@@ -329,6 +342,10 @@ Contributions are welcome. Please open an issue first to discuss what you'd like
 5. Open a Pull Request
 
 ---
+
+## Acknowledgements
+
+This project is based on and derived from **[Feed2040](https://github.com/0xhav0c/Feed2040)** (MIT License). Thanks to the original author and contributors for the foundation.
 
 ## License
 
