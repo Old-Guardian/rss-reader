@@ -29,13 +29,13 @@ import {
   READING_ASSISTANT_ICON,
   READING_ASSISTANT_NAME,
 } from "@/lib/ai/agents-shared";
+import { BLANK_PAGE_COMMAND_COUNT } from "@/lib/ai/preset-commands-shared";
 import { CompactionDivider } from "./CompactionDivider";
 import { Composer, type ComposerChip } from "./Composer";
 import { ContextUsageMeter } from "./ContextUsageMeter";
 import { MessageBubble } from "./MessageBubble";
 import {
   MAX_ATTACHED_ARTICLES,
-  PRESET_PROMPTS,
   type AssistantUIMessage,
   type ChatModelDTO,
   type ChatModelsData,
@@ -256,6 +256,8 @@ export function ConversationView({
     agentsLoaded,
     agentsFetched,
     refreshAgents,
+    presetCommands,
+    presetCommandsLoaded,
     customInstructions,
     language,
     newAgentId,
@@ -312,7 +314,7 @@ export function ConversationView({
   const answeringRef = useRef(false);
 
   const scrollEndRef = useRef<HTMLDivElement>(null);
-  const mentionMenuOpenRef = useRef(false);
+  const menuOpenRef = useRef(false);
   const popoverOpenRef = useRef(false);
   const inputRef = useRef(input);
   const contextItemsRef = useRef(contextItems);
@@ -325,8 +327,8 @@ export function ConversationView({
     contextItemsRef.current = contextItems;
   }, [contextItems]);
 
-  const handleMentionMenuOpenChange = useCallback((open: boolean) => {
-    mentionMenuOpenRef.current = open;
+  const handleMenuOpenChange = useCallback((open: boolean) => {
+    menuOpenRef.current = open;
   }, []);
 
   const handlePopoverOpenChange = useCallback((open: boolean) => {
@@ -1961,12 +1963,13 @@ export function ConversationView({
 
   // Escape stops a running generation or compaction when focus is inside the
   // assistant panel, without blurring fields, closing the mobile sheet, or
-  // closing the article. An open @ mention menu or meter popover owns Escape first.
+  // closing the article. An open @ mention or / command menu or meter popover
+  // owns Escape first.
   useEffect(() => {
     if (!isBusy) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
-      if (mentionMenuOpenRef.current || popoverOpenRef.current) return;
+      if (menuOpenRef.current || popoverOpenRef.current) return;
       const panel = document.querySelector("[data-assistant-panel]");
       if (!panel) return;
       const target = event.target instanceof Node ? event.target : null;
@@ -2013,8 +2016,16 @@ export function ConversationView({
     : [];
   const starterButtons =
     customStarters.length > 0
-      ? customStarters.map((text) => ({ label: text, text }))
-      : PRESET_PROMPTS.map((preset) => ({ label: preset.label, text: preset.q }));
+      ? customStarters.map((text) => ({ label: text, title: text, text }))
+      : !presetCommandsLoaded
+        ? []
+        : presetCommands
+            .slice(0, BLANK_PAGE_COMMAND_COUNT)
+            .map((command) => ({
+              label: command.name,
+              title: command.prompt,
+              text: command.prompt,
+            }));
   const activeAgentDeleted =
     !isNew && Boolean(effectiveConversationAgent?.deleted);
   const deletedAgentName = effectiveConversationAgent?.previousName ?? null;
@@ -2091,7 +2102,7 @@ export function ConversationView({
                 <button
                   key={`${index}-${starter.label.slice(0, 40)}`}
                   type="button"
-                  title={starter.label}
+                  title={starter.title}
                   disabled={isBusy || (isNew && !pickerReady)}
                   onClick={() => void handleSend(starter.text)}
                   className="max-w-full rounded-lg border border-border bg-card px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
@@ -2295,6 +2306,8 @@ export function ConversationView({
           attachedArticleIds={attachedArticleIds}
           currentArticle={currentArticle}
           onAttachArticle={handleAttachArticle}
+          presetCommands={presetCommands}
+          presetCommandsLoaded={presetCommandsLoaded}
           onSubmit={(text) => {
             if (!editingMessageId) void handleSend(text);
             else if (text.trim()) {
@@ -2304,7 +2317,7 @@ export function ConversationView({
           onStop={handleStop}
           isBusy={isBusy}
           stopping={stopping}
-          onMentionMenuOpenChange={handleMentionMenuOpenChange}
+          onMenuOpenChange={handleMenuOpenChange}
         />
       </div>
 

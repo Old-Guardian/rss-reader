@@ -36,6 +36,8 @@ model User {
   aiTaskSettings    AITaskSetting[]
   conversations     Conversation[]
   agents            Agent[]
+  presetCommands    PresetCommand[]
+  presetCommandsSeededAt DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -437,11 +439,28 @@ model AITaskSetting {
   task    String  // "chat" | "summary" | "translation" | "briefing" | "suggestions"
   modelId String? // AIModel.id, set null on model delete (falls back to chat default)
   effort  String? // null = use model's defaultEffort
+  instructions String @default("")
 
   user  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   model AIModel? @relation(fields: [modelId], references: [id], onDelete: SetNull)
 
   @@unique([userId, task])
+}
+
+model PresetCommand {
+  id       String @id @default(cuid())
+  userId   String
+  name     String
+  nameKey  String
+  prompt   String @db.Text
+  position Int
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, nameKey])
+  @@index([userId, position])
 }
 
 model Conversation {

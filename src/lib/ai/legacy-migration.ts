@@ -44,7 +44,7 @@ export async function resolveServerCredentials(
 
 // The user row exists even before AISettings does. Serialize registry writes
 // across processes without blocking foreign-key checks on unrelated user data.
-function withRegistryLock<T>(
+export function withRegistryLock<T>(
   userId: string,
   run: (tx: Prisma.TransactionClient) => Promise<T>
 ): Promise<T> {

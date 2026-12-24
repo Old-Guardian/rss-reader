@@ -6,6 +6,7 @@ import { CardSkeleton, LANGUAGES, SaveBar, Select, SettingRow, SettingsCard } fr
 import { AiProvidersSection } from "./AiProvidersSection";
 import { AiTasksSection } from "./AiTasksSection";
 import { AgentsSection, CustomInstructionsCard } from "./AgentsSection";
+import { PresetCommandsSection } from "./PresetCommandsSection";
 import type { ProviderDTO, TaskSettingDTO } from "./ai-types";
 
 export function AiSection() {
@@ -71,6 +72,7 @@ export function AiSection() {
       <AiProvidersSection providers={providers} onChanged={reloadRegistry} />
       <AiTasksSection providers={providers} savedTasks={tasks} onSaved={setTasks} />
       <AgentsSection providers={providers} />
+      <PresetCommandsSection />
       <CustomInstructionsCard
         savedInstructions={savedInstructions}
         onSaved={setSavedInstructions}
