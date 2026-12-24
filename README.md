@@ -28,10 +28,11 @@ Feed2040 collects your feeds, summarizes and ranks articles with OpenAI, Anthrop
 
 **AI** (OpenAI, Anthropic, or any OpenAI-compatible API: Ollama, OpenRouter, LiteLLM, …)
 - **Global assistant sidebar** — multi-turn, streaming conversations (`i` shortcut or toolbar button; full-screen drawer on mobile) that remember context across articles and keep generating even if you close the tab.
+- **Preset commands** — pick reusable prompts with `/` in the assistant composer, edit them before sending, and manage your own commands in Settings. Agents can also offer starter prompts on the empty page.
 - **Summaries & translation fallback** — summarize articles and translate when free translation is unavailable.
 - **Daily briefings** — scheduled, importance-ranked briefings, optionally limited to certain categories.
 - **Suggestions** — tag and category suggestions for articles and feeds.
-- **Per-task model & reasoning defaults** — connect multiple providers, enable multiple models with models.dev capability metadata (overridable manually), and pick models and reasoning effort per task.
+- **Per-task model & reasoning defaults** — connect multiple providers, enable multiple models with models.dev capability metadata (overridable manually), and pick models and reasoning effort per task, with optional additional instructions for summaries, translation, daily briefings and suggestions.
 
 **Alerts & delivery**
 - **Alert rules** — keyword rules that notify you and can also mark as read, bookmark or tag matching articles.
