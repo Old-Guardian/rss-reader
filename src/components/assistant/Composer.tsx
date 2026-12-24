@@ -14,10 +14,16 @@ import {
   type SyntheticEvent,
 } from "react";
 import { ArrowUp, FileText, Loader2, Paperclip, Square, X } from "lucide-react";
-import type { CurrentArticleInfo, ArticleSearchResult } from "./types";
+import type {
+  CurrentArticleInfo,
+  ArticleSearchResult,
+  PresetCommandDTO,
+} from "./types";
 import { cn } from "@/lib/utils";
 import { MentionMenu } from "./MentionMenu";
+import { CommandMenu } from "./CommandMenu";
 import { findMentions, mentionText, type MentionTarget } from "./mentions";
+import { detectSlashCommand, filterPresetCommands } from "./commands";
 
 export interface ComposerChip {
   key: string;
@@ -30,6 +36,12 @@ export interface ComposerChip {
 }
 
 interface MentionState {
+  start: number;
+  caret: number;
+  query: string;
+}
+
+interface CommandState {
   start: number;
   caret: number;
   query: string;
@@ -58,6 +70,11 @@ function detectMention(
 }
 
 function sameMention(a: MentionState | null, b: MentionState | null): boolean {
+  if (!a || !b) return a === b;
+  return a.start === b.start && a.caret === b.caret && a.query === b.query;
+}
+
+function sameCommand(a: CommandState | null, b: CommandState | null): boolean {
   if (!a || !b) return a === b;
   return a.start === b.start && a.caret === b.caret && a.query === b.query;
 }
@@ -101,11 +118,13 @@ export function Composer({
   attachedArticleIds,
   currentArticle,
   onAttachArticle,
+  presetCommands,
+  presetCommandsLoaded,
   onSubmit,
   onStop,
   isBusy,
   stopping,
-  onMentionMenuOpenChange,
+  onMenuOpenChange,
 }: {
   value: string;
   onValueChange: (value: string) => void;
@@ -119,11 +138,13 @@ export function Composer({
   attachedArticleIds: Set<string>;
   currentArticle: CurrentArticleInfo | null;
   onAttachArticle: (article: CurrentArticleInfo) => void;
+  presetCommands: PresetCommandDTO[];
+  presetCommandsLoaded: boolean;
   onSubmit: (text: string) => void;
   onStop: () => void | Promise<void>;
   isBusy: boolean;
   stopping: boolean;
-  onMentionMenuOpenChange: (open: boolean) => void;
+  onMenuOpenChange: (open: boolean) => void;
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const mirrorRef = useRef<HTMLDivElement>(null);
@@ -133,6 +154,8 @@ export function Composer({
   const [results, setResults] = useState<ArticleSearchResult[]>([]);
   const [loading, setLoading] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [command, setCommand] = useState<CommandState | null>(null);
+  const [commandActiveIndex, setCommandActiveIndex] = useState(0);
   // Articles referred to as "@Title" in this composer, by chip key. Chips that
   // were never mentioned (such as the followed article) are independent of the
   // text; for mentioned ones, deleting the text removes the chip.
@@ -148,16 +171,41 @@ export function Composer({
   // not a mention and Enter must send again.
   const noMatchRef = useRef<{ start: number; query: string } | null>(null);
   const mentionRef = useRef<MentionState | null>(null);
+  const commandRef = useRef<CommandState | null>(null);
 
-  const applyMention = useCallback(
-    (next: MentionState | null) => {
-      if (sameMention(mentionRef.current, next)) return;
-      mentionRef.current = next;
-      setMention(next);
-      onMentionMenuOpenChange(next !== null);
-    },
-    [onMentionMenuOpenChange]
-  );
+  const applyMention = useCallback((next: MentionState | null) => {
+    if (sameMention(mentionRef.current, next)) return;
+    mentionRef.current = next;
+    setMention(next);
+  }, []);
+
+  const applyCommand = useCallback((next: CommandState | null) => {
+    if (sameCommand(commandRef.current, next)) return;
+    commandRef.current = next;
+    setCommand(next);
+    setCommandActiveIndex(0);
+  }, []);
+
+  const commandMatches = useMemo(() => {
+    if (!command || !presetCommandsLoaded) return [];
+    return filterPresetCommands(presetCommands, command.query);
+  }, [command, presetCommands, presetCommandsLoaded]);
+  const slashCandidateOpen =
+    command !== null && presetCommandsLoaded && commandMatches.length > 0;
+  // Both menus can never be open together; the trigger closer to the caret wins.
+  const commandMenuOpen =
+    slashCandidateOpen &&
+    (mention === null ||
+      (command !== null && command.start > mention.start));
+  const mentionMenuOpen = mention !== null && !commandMenuOpen;
+  const menuOpen = mentionMenuOpen || commandMenuOpen;
+
+  // Synchronize state when commands load/shift while both triggers are present.
+  useEffect(() => {
+    if (!slashCandidateOpen || !mention) return;
+    if (command && command.start > mention.start) applyMention(null);
+    else applyCommand(null);
+  }, [slashCandidateOpen, mention, command, applyMention, applyCommand]);
 
   // Suppress only the mention that was inserted/dismissed; later `@` presses
   // open a fresh menu. Edits over the `@` itself clear the suppression.
@@ -192,9 +240,10 @@ export function Composer({
   useEffect(() => {
     const prev = prevValueRef.current;
     if (prev === value) return;
-    // Mentions in loaded text (an edited message, a restored draft) are done.
+    // Mentions and commands in loaded text (an edited message, a restored
+    // draft) are done.
     suppressedIndicesRef.current = new Set(
-      [...value.matchAll(/@/g)].map((m) => m.index)
+      [...value.matchAll(/[@/]/g)].map((m) => m.index)
     );
     noMatchRef.current = null;
     prevValueRef.current = value;
@@ -203,25 +252,31 @@ export function Composer({
       new Map(chips.filter((c) => loaded.has(c.key)).map((c) => [c.key, c]))
     );
     applyMention(null);
+    applyCommand(null);
     setResults([]);
     setLoading(false);
-  }, [value, chips, applyMention]);
+  }, [value, chips, applyMention, applyCommand]);
+
+  useLayoutEffect(() => {
+    onMenuOpenChange(menuOpen);
+  }, [menuOpen, onMenuOpenChange]);
 
   useEffect(
     () => () => {
-      onMentionMenuOpenChange(false);
+      onMenuOpenChange(false);
     },
-    [onMentionMenuOpenChange]
+    [onMenuOpenChange]
   );
 
   // Starting an edit moves to the composer, with the caret after the text.
   useEffect(() => {
     applyMention(null);
+    applyCommand(null);
     const el = textareaRef.current;
     if (!editing || !el) return;
     el.focus();
     el.setSelectionRange(el.value.length, el.value.length);
-  }, [editing, applyMention]);
+  }, [editing, applyMention, applyCommand]);
 
   // Restore caret after a programmatic mention insertion.
   useEffect(() => {
@@ -234,8 +289,8 @@ export function Composer({
     el.setSelectionRange(caret, caret);
   }, [value]);
 
-  const mentionQuery = mention?.query ?? null;
-  const mentionStart = mention?.start ?? null;
+  const mentionQuery = mentionMenuOpen && mention ? mention.query : null;
+  const mentionStart = mentionMenuOpen && mention ? mention.start : null;
 
   // Debounced article search for the active @query, ignoring stale responses.
   useEffect(() => {
@@ -279,23 +334,48 @@ export function Composer({
     return () => clearTimeout(timer);
   }, [mentionQuery, mentionStart, currentArticle?.id]);
 
-  const updateMention = useCallback(
-    (nextValue: string, caret: number) => {
-      const next = detectMention(
+  const updateMenus = useCallback(
+    (nextValue: string, caret: number, collapsed: boolean) => {
+      const nextMention = detectMention(
         nextValue,
         caret,
         suppressedIndicesRef.current
       );
+      const nextCommand = collapsed
+        ? detectSlashCommand(nextValue, caret, suppressedIndicesRef.current)
+        : null;
+      const matches =
+        nextCommand && presetCommandsLoaded
+          ? filterPresetCommands(presetCommands, nextCommand.query)
+          : [];
+      const slashValid = Boolean(
+        nextCommand && presetCommandsLoaded && matches.length > 0
+      );
+
+      let activeMention = nextMention;
+      let activeCommand: CommandState | null = null;
+      if (slashValid && nextCommand) {
+        if (!nextMention || nextCommand.start > nextMention.start) {
+          activeMention = null;
+          activeCommand = nextCommand;
+        }
+      } else if (nextMention) {
+        activeCommand = null;
+      } else {
+        activeCommand = nextCommand;
+      }
+
       const noMatch = noMatchRef.current;
       const hopeless =
-        next !== null &&
+        activeMention !== null &&
         noMatch !== null &&
-        next.start === noMatch.start &&
-        next.query.length > noMatch.query.length &&
-        next.query.startsWith(noMatch.query);
-      applyMention(hopeless ? null : next);
+        activeMention.start === noMatch.start &&
+        activeMention.query.length > noMatch.query.length &&
+        activeMention.query.startsWith(noMatch.query);
+      applyMention(hopeless ? null : activeMention);
+      applyCommand(activeCommand);
     },
-    [applyMention]
+    [presetCommands, presetCommandsLoaded, applyMention, applyCommand]
   );
 
   // Mentions whose article is attached, by this message or an earlier one.
@@ -342,11 +422,20 @@ export function Composer({
       }
     }
 
-    updateMention(next, caret);
+    updateMenus(
+      next,
+      caret,
+      e.target.selectionStart === e.target.selectionEnd
+    );
   };
 
   const handleSelect = (e: SyntheticEvent<HTMLTextAreaElement>) => {
-    updateMention(e.currentTarget.value, e.currentTarget.selectionStart ?? 0);
+    const el = e.currentTarget;
+    updateMenus(
+      el.value,
+      el.selectionStart ?? 0,
+      el.selectionStart === el.selectionEnd
+    );
   };
 
   const selectResult = useCallback(
@@ -397,6 +486,38 @@ export function Composer({
     ]
   );
 
+  const selectCommand = useCallback(
+    (selected: PresetCommandDTO) => {
+      if (!command) return;
+      const suffix = value.slice(command.caret);
+      const needsSpace = suffix.length > 0 && !/^\s/.test(suffix);
+      const inserted = `${selected.prompt}${needsSpace ? " " : ""}`;
+      const nextValue =
+        value.slice(0, command.start) + inserted + suffix;
+      const nextCaret = command.start + inserted.length;
+
+      applyValueDiff(value, nextValue);
+      for (let i = 0; i < inserted.length; i++) {
+        if (inserted[i] === "@" || inserted[i] === "/") {
+          suppressedIndicesRef.current.add(command.start + i);
+        }
+      }
+      prevValueRef.current = nextValue;
+      pendingCaretRef.current = nextCaret;
+      onValueChange(nextValue);
+      applyCommand(null);
+      applyMention(null);
+    },
+    [
+      command,
+      value,
+      applyValueDiff,
+      onValueChange,
+      applyCommand,
+      applyMention,
+    ]
+  );
+
   const dismissMention = useCallback(() => {
     if (!mention) return;
     suppressedIndicesRef.current.add(mention.start);
@@ -405,6 +526,22 @@ export function Composer({
     setLoading(false);
   }, [mention, applyMention]);
 
+  const dismissCommand = useCallback(() => {
+    if (!command) return;
+    suppressedIndicesRef.current.add(command.start);
+    applyCommand(null);
+  }, [command, applyCommand]);
+
+  const shownCommandIndex =
+    commandMenuOpen && commandMatches.length > 0
+      ? Math.min(commandActiveIndex, commandMatches.length - 1)
+      : 0;
+  const activeResult = mentionMenuOpen && mention ? results[activeIndex] : undefined;
+  const activeCommand =
+    commandMenuOpen && commandMatches.length > 0
+      ? commandMatches[shownCommandIndex]
+      : undefined;
+
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     // While an IME is composing, its keys (including Enter/Esc/arrows) belong
     // to the IME, not to the menu or send.
@@ -412,7 +549,7 @@ export function Composer({
 
     // With nothing to pick, only Escape belongs to the menu.
     const menuHasKeys = loading || results.length > 0;
-    if (mention) {
+    if (mentionMenuOpen && mention) {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -436,6 +573,35 @@ export function Composer({
         e.stopPropagation();
         const selected = results[activeIndex];
         if (selected) selectResult(selected);
+        return;
+      }
+    }
+
+    if (commandMenuOpen && command) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissCommand();
+        return;
+      }
+      if (commandMatches.length > 0 && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        e.stopPropagation();
+        setCommandActiveIndex((prev) =>
+          e.key === "ArrowDown"
+            ? (prev + 1) % commandMatches.length
+            : (prev - 1 + commandMatches.length) % commandMatches.length
+        );
+        return;
+      }
+      if (
+        commandMatches.length > 0 &&
+        !e.shiftKey &&
+        (e.key === "Enter" || e.key === "Tab")
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeCommand) selectCommand(activeCommand);
         return;
       }
     }
@@ -466,8 +632,6 @@ export function Composer({
     }
   };
   useLayoutEffect(syncMirrorScroll, [value, highlight]);
-
-  const activeResult = mention ? results[activeIndex] : undefined;
 
   return (
     <>
@@ -538,7 +702,7 @@ export function Composer({
         }}
         className="relative flex items-end gap-2 rounded-xl border border-input bg-muted/40 p-2 focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/30"
       >
-        {mention && (
+        {mentionMenuOpen && mention && (
           <MentionMenu
             listboxId={listboxId}
             results={results}
@@ -547,6 +711,15 @@ export function Composer({
             attachedArticleIds={attachedArticleIds}
             onHover={setActiveIndex}
             onSelect={selectResult}
+          />
+        )}
+        {commandMenuOpen && (
+          <CommandMenu
+            listboxId={listboxId}
+            commands={commandMatches}
+            activeIndex={shownCommandIndex}
+            onHover={setCommandActiveIndex}
+            onSelect={selectCommand}
           />
         )}
         <div className="relative min-w-0 flex-1">
@@ -572,24 +745,30 @@ export function Composer({
             onChange={handleChange}
             onSelect={handleSelect}
             onBlur={() => {
-              if (mention) dismissMention();
+              if (mentionMenuOpen) dismissMention();
+              if (commandMenuOpen) dismissCommand();
+              else applyCommand(null);
             }}
             onKeyDown={handleKeyDown}
             onScroll={syncMirrorScroll}
             rows={2}
             placeholder={
               editing
-                ? "Update your message… use @ to attach an article"
-                : "Ask a follow-up… use @ to attach an article"
+                ? "Update your message… use @ for articles or / for commands"
+                : "Ask a follow-up… use @ for articles or / for commands"
             }
             aria-label={editing ? "Edit message" : "Message assistant"}
             role="combobox"
-            aria-expanded={mention !== null}
+            aria-expanded={menuOpen}
             aria-controls={listboxId}
             aria-autocomplete="list"
             aria-haspopup="listbox"
             aria-activedescendant={
-              activeResult ? `${listboxId}-option-${activeIndex}` : undefined
+              activeCommand
+                ? `${listboxId}-option-${shownCommandIndex}`
+                : activeResult
+                  ? `${listboxId}-option-${activeIndex}`
+                  : undefined
             }
             readOnly={stopping}
             className={cn(

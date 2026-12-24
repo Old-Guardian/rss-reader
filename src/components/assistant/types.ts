@@ -195,11 +195,13 @@ export interface ChatModelsData {
   default: { modelId: string; effort: EffortLevel | null } | null;
 }
 
-export const PRESET_PROMPTS = [
-  { label: "Key points", q: "What are the key points of this article?" },
-  { label: "Simplify", q: "Explain this article in simple terms." },
-  { label: "Why it matters", q: "Why does this matter and who is affected?" },
-] as const;
+export interface PresetCommandDTO {
+  id: string;
+  name: string;
+  nameKey: string;
+  prompt: string;
+  position: number;
+}
 
 export const MAX_ATTACHED_ARTICLES = 10;
 

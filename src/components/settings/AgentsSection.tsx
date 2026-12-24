@@ -685,7 +685,7 @@ function AgentEditorDialog({
             </div>
             {starters.length === 0 ? (
               <p className="text-[13px] text-muted-foreground">
-                No starter prompts. The default buttons are shown instead.
+                No starter prompts. Your preset commands are shown instead.
               </p>
             ) : (
               <ul className="space-y-2">

@@ -19,6 +19,7 @@ import {
   MIN_SIDEBAR_WIDTH,
   type AgentDTO,
   type CurrentArticleInfo,
+  type PresetCommandDTO,
 } from "./types";
 import {
   READING_ASSISTANT_ICON,
@@ -116,6 +117,9 @@ export interface AssistantContextValue {
   agentsLoaded: boolean;
   agentsFetched: boolean;
   refreshAgents: () => Promise<void>;
+  presetCommands: PresetCommandDTO[];
+  presetCommandsLoaded: boolean;
+  refreshPresetCommands: () => Promise<void>;
   customInstructions: string;
   language: string;
   newAgentId: string | null;
@@ -143,6 +147,8 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
   const [agents, setAgents] = useState<AgentDTO[]>([]);
   const [agentsLoaded, setAgentsLoaded] = useState(false);
   const [agentsFetched, setAgentsFetched] = useState(false);
+  const [presetCommands, setPresetCommands] = useState<PresetCommandDTO[]>([]);
+  const [presetCommandsLoaded, setPresetCommandsLoaded] = useState(false);
   const [customInstructions, setCustomInstructions] = useState("");
   const [language, setLanguage] = useState("en");
   const [newAgentId, setNewAgentId] = useState<string | null>(null);
@@ -179,6 +185,20 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const refreshPresetCommands = useCallback(async () => {
+    try {
+      const res = await fetch("/api/preset-commands");
+      const json = await res.json().catch(() => null);
+      if (res.ok && Array.isArray(json?.data)) {
+        setPresetCommands(json.data as PresetCommandDTO[]);
+      }
+    } catch {
+      // Failure to load preset commands must not block chatting.
+    } finally {
+      setPresetCommandsLoaded(true);
+    }
+  }, []);
+
   const refreshAiSettings = useCallback(async () => {
     try {
       const res = await fetch("/api/settings/ai");
@@ -202,18 +222,25 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     void refreshAgents();
+    void refreshPresetCommands();
     void refreshAiSettings();
-  }, [refreshAgents, refreshAiSettings]);
+  }, [refreshAgents, refreshPresetCommands, refreshAiSettings]);
 
   useEffect(() => {
     const onAgentsChanged = () => {
       void refreshAgents();
       void refreshAiSettings();
     };
+    const onCommandsChanged = () => {
+      void refreshPresetCommands();
+    };
     window.addEventListener("assistant:agents-changed", onAgentsChanged);
-    return () =>
+    window.addEventListener("assistant:commands-changed", onCommandsChanged);
+    return () => {
       window.removeEventListener("assistant:agents-changed", onAgentsChanged);
-  }, [refreshAgents, refreshAiSettings]);
+      window.removeEventListener("assistant:commands-changed", onCommandsChanged);
+    };
+  }, [refreshAgents, refreshAiSettings, refreshPresetCommands]);
 
   useEffect(() => {
     if (!agentsLoaded || !newAgentId) return;
@@ -299,7 +326,8 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     setActiveAgentDisplay(READING_DISPLAY);
     // Pick up agents created, edited or deleted on another device.
     void refreshAgents();
-  }, [refreshAgents]);
+    void refreshPresetCommands();
+  }, [refreshAgents, refreshPresetCommands]);
 
   const openConversation = useCallback((id: string) => {
     setActiveConversationId(id);
@@ -312,7 +340,8 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
     setView("chat");
     setOpen(true);
     void refreshAgents();
-  }, [setOpen, refreshAgents]);
+    void refreshPresetCommands();
+  }, [setOpen, refreshAgents, refreshPresetCommands]);
 
   const openWithCurrentArticle = useCallback(
     (article?: CurrentArticleInfo) => {
@@ -361,6 +390,9 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       agentsLoaded,
       agentsFetched,
       refreshAgents,
+      presetCommands,
+      presetCommandsLoaded,
+      refreshPresetCommands,
       customInstructions,
       language,
       newAgentId,
@@ -391,6 +423,9 @@ export function AssistantProvider({ children }: { children: ReactNode }) {
       agentsLoaded,
       agentsFetched,
       refreshAgents,
+      presetCommands,
+      presetCommandsLoaded,
+      refreshPresetCommands,
       customInstructions,
       language,
       newAgentId,

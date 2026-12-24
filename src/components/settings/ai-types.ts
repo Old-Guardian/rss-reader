@@ -45,6 +45,15 @@ export interface TaskSettingDTO {
   task: AITask;
   modelId: string | null;
   effort: EffortLevel | null;
+  instructions: string;
+}
+
+export interface PresetCommandSettingDTO {
+  id: string;
+  name: string;
+  nameKey: string;
+  prompt: string;
+  position: number;
 }
 
 export const KIND_META: Record<
