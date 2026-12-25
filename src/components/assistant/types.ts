@@ -181,6 +181,7 @@ export interface ChatModelDTO {
   defaultEffort: string;
   maxOutput: number | null;
   supportsTools: boolean;
+  available?: boolean;
   effectiveKind: ProviderKind;
 }
 

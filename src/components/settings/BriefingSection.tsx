@@ -45,17 +45,18 @@ const same = (a: Briefing, b: Briefing) =>
 export function BriefingSection({ active, onNavigate }: { active: boolean; onNavigate: (section: string) => void }) {
   return (
     <div className="space-y-6">
-      <ScheduleCard />
+      <ScheduleCard active={active} />
       <TelegramDeliveryCard active={active} onNavigate={onNavigate} />
     </div>
   );
 }
 
-function ScheduleCard() {
+function ScheduleCard({ active }: { active: boolean }) {
   const uid = useId();
   const [saved, setSaved] = useState<Briefing | null>(null);
   const [draft, setDraft] = useState<Briefing | null>(null);
   const [categories, setCategories] = useState<{ id: string; name: string }[]>([]);
+  const [planBlocked, setPlanBlocked] = useState(false);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -73,6 +74,7 @@ function ScheduleCard() {
         };
         setSaved(b);
         setDraft(b);
+        setPlanBlocked(Boolean(ai.data?.scheduledBriefingPlanBlocked));
         const flat: { id: string; name: string }[] = [];
         const walk = (c: { id: string; name: string; children?: unknown[] }) => {
           flat.push({ id: c.id, name: c.name });
@@ -93,6 +95,26 @@ function ScheduleCard() {
       }
     })();
   }, []);
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch("/api/settings/ai");
+        if (!res.ok) return;
+        const ai = await res.json();
+        if (!cancelled) {
+          setPlanBlocked(Boolean(ai.data?.scheduledBriefingPlanBlocked));
+        }
+      } catch {
+        /* keep current hint */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [active]);
 
   const zones = useMemo(() => timeZones(draft?.briefingTimezone), [draft?.briefingTimezone]);
 
@@ -147,6 +169,16 @@ function ScheduleCard() {
           onCheckedChange={(v: boolean) => setDraft({ ...draft, briefingEnabled: v })}
         />
       </SettingRow>
+      {planBlocked && (
+        <div className="py-4">
+          <Note tone="warning">
+            Automatic briefings are skipped while the Summary or Daily briefing task
+            uses a ChatGPT plan model. You can still generate a briefing by hand on the
+            Briefing page, or choose another model for those tasks in AI provider
+            settings.
+          </Note>
+        </div>
+      )}
       {draft.briefingEnabled && (
         <>
           <SettingRow label="At" description="One briefing at each of these times.">
