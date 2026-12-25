@@ -3,6 +3,7 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { suggestTags } from "@/lib/ai/summarizer";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
+import { planErrorResponse } from "@/lib/ai/chatgpt-plan/http";
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const session = await auth();
@@ -50,6 +51,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
     return NextResponse.json({ data: { tags: suggestions } });
   } catch (error) {
+    const planResponse = planErrorResponse(error);
+    if (planResponse) return planResponse;
     console.error("Suggest tags error:", error);
     return NextResponse.json({ error: "Failed to suggest tags" }, { status: 500 });
   }

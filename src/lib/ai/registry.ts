@@ -12,6 +12,11 @@ import {
 } from "./effort";
 import { ensureRegistry, resolveServerCredentials } from "./legacy-migration";
 import { effectiveProviderKind } from "./provider-kind";
+import { createPlanLanguageModel } from "./chatgpt-plan/model";
+import { assertPlanConnectionUsable } from "./chatgpt-plan/service";
+import { CHATGPT_PLAN_KIND } from "./chatgpt-plan/config";
+import { PlanError, unwrapPlanError } from "./chatgpt-plan/errors";
+import { buildPlanConnectionDTO, type PlanConnectionDTO } from "./chatgpt-plan/status";
 
 export type AITask = "chat" | "summary" | "translation" | "briefing" | "suggestions";
 
@@ -35,6 +40,7 @@ export interface AIModelDTO {
   supportsTools: boolean;
   capabilitySource: string;
   defaultEffort: string;
+  available: boolean;
 }
 
 export interface AIProviderDTO {
@@ -47,12 +53,14 @@ export interface AIProviderDTO {
   apiKeyMask: string | null;
   serverConfigured: boolean;
   models: AIModelDTO[];
+  plan?: PlanConnectionDTO | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
 export interface AIProviderRecord {
   id: string;
+  userId: string;
   name: string;
   kind: string;
   source: string;
@@ -72,6 +80,7 @@ export interface AIModelRecord {
   supportsTools: boolean;
   capabilitySource: string;
   defaultEffort: string;
+  available: boolean;
   provider: AIProviderRecord;
 }
 
@@ -96,18 +105,29 @@ function safeDecryptKey(ciphertext: string | null | undefined): string | null {
 export async function listProviders(userId: string): Promise<AIProviderDTO[]> {
   await ensureRegistry(userId);
 
-  const [rows, serverOpenAI, serverAnthropic] = await Promise.all([
+  const [rows, serverOpenAI, serverAnthropic, userCount] = await Promise.all([
     prisma.aIProvider.findMany({
       where: { userId },
       include: {
         models: {
           orderBy: [{ displayName: "asc" }, { modelId: "asc" }],
         },
+        planConnection: {
+          select: {
+            status: true,
+            clientId: true,
+            accessToken: true,
+            refreshToken: true,
+            pendingSignIn: true,
+            pendingExpiresAt: true,
+          },
+        },
       },
       orderBy: [{ source: "asc" }, { createdAt: "asc" }],
     }),
     resolveServerCredentials("openai"),
     resolveServerCredentials("anthropic"),
+    prisma.user.count(),
   ]);
 
   return rows.map((p) => {
@@ -142,7 +162,11 @@ export async function listProviders(userId: string): Promise<AIProviderDTO[]> {
         supportsTools: m.supportsTools,
         capabilitySource: m.capabilitySource,
         defaultEffort: m.defaultEffort,
+        available: m.available,
       })),
+      ...(p.kind === CHATGPT_PLAN_KIND
+        ? { plan: buildPlanConnectionDTO(p.planConnection, userCount) }
+        : {}),
       createdAt: p.createdAt,
       updatedAt: p.updatedAt,
     };
@@ -174,6 +198,31 @@ async function resolveProviderRuntime(
   }
 
   const kind = effectiveProviderKind(storedKind, providerRecord.source, baseUrl);
+
+  if (kind === "chatgpt-plan") {
+    if (providerRecord.source === "server") {
+      throw new PlanError("reauthorization_required");
+    }
+    const modelRow = await prisma.aIModel.findUnique({
+      where: {
+        providerId_modelId: {
+          providerId: providerRecord.id,
+          modelId,
+        },
+      },
+      select: { available: true },
+    });
+    if (modelRow && !modelRow.available) {
+      throw new PlanError("model_unavailable");
+    }
+    await assertPlanConnectionUsable(providerRecord.userId, providerRecord.id);
+    const model = createPlanLanguageModel({
+      userId: providerRecord.userId,
+      providerId: providerRecord.id,
+      modelId,
+    });
+    return { model, effectiveKind: kind };
+  }
 
   if (kind === "openai") {
     const provider = createOpenAI({
@@ -277,6 +326,9 @@ async function resolveModelSelection(
   selection: TaskModelSelection
 ): Promise<ResolvedTaskModel> {
   const { record, requestedEffort } = selection;
+  if (record.provider.kind === CHATGPT_PLAN_KIND && !record.available) {
+    throw new PlanError("model_unavailable");
+  }
   const { model, effectiveKind } = await resolveProviderRuntime(
     record.provider,
     record.modelId
@@ -386,6 +438,7 @@ export async function resolveChatModelWithPrecedence(
     try {
       return await resolveModelSelection(candidate);
     } catch (err) {
+      if (err instanceof PlanError || unwrapPlanError(err)) throw err;
       lastError = err;
     }
   }
@@ -398,6 +451,7 @@ export async function resolveChatModelWithPrecedence(
   try {
     return await resolveModelSelection(chatSelection);
   } catch (err) {
+    if (err instanceof PlanError || unwrapPlanError(err)) throw err;
     lastError = err;
   }
   if (lastError) throw lastError;
@@ -418,4 +472,59 @@ export async function getChatModelDefault(
     modelId: selection.record.id,
     effort: resolveEffort(selection.record, selection.requestedEffort),
   };
+}
+
+/**
+ * Whether a task's effective default model (including the chat fallback) is a
+ * ChatGPT plan model. Used to skip scheduled briefings without a DB/model call.
+ */
+export async function isTaskUsingPlanModel(
+  userId: string,
+  task: AITask
+): Promise<boolean> {
+  await ensureRegistry(userId);
+  const selection = await selectTaskModel(userId, task);
+  return selection?.record.provider.kind === CHATGPT_PLAN_KIND;
+}
+
+/**
+ * Tasks and agents whose effective model belongs to the given provider and
+ * would move to another model if the provider were removed.
+ */
+export async function getTasksAndAgentsAffectedByProvider(
+  userId: string,
+  providerId: string
+): Promise<{
+  tasks: AITask[];
+  agents: Array<{ id: string; name: string }>;
+}> {
+  await ensureRegistry(userId);
+  const [settings, firstEnabled, agents] = await Promise.all([
+    prisma.aITaskSetting.findMany({
+      where: { userId },
+      include: { model: { include: { provider: true } } },
+    }),
+    prisma.aIModel.findFirst({
+      where: { provider: { userId } },
+      include: { provider: true },
+      orderBy: [{ provider: { source: "asc" } }, { createdAt: "asc" }],
+    }),
+    prisma.agent.findMany({
+      where: { userId, model: { providerId } },
+      select: { id: true, name: true },
+      orderBy: { name: "asc" },
+    }),
+  ]);
+  const byTask = new Map(settings.map((s) => [s.task, s]));
+  const chatSetting = byTask.get("chat");
+  const fallbackProviderId = chatSetting?.model?.provider.id ?? firstEnabled?.provider.id ?? null;
+  const tasks: AITask[] = [];
+  for (const task of AI_TASKS) {
+    const row = byTask.get(task);
+    const effectiveProviderId =
+      row?.model?.provider.id ??
+      (task === "chat" ? firstEnabled?.provider.id ?? null : fallbackProviderId);
+    if (effectiveProviderId === providerId) tasks.push(task);
+  }
+  return { tasks, agents };
 }

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { verifyCronAuth } from "@/lib/cron-auth";
 import { generateAndStoreDigest } from "@/lib/ai/digest-service";
+import { unwrapPlanError } from "@/lib/ai/chatgpt-plan/errors";
 import { latestDueSlot, recordFailedAttempt, shouldAttempt } from "@/lib/schedule";
 import { resolveTimezone } from "@/lib/timezone";
 
@@ -66,12 +67,13 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           source: "scheduled",
           categoryIds: settings.briefingCategories?.length ? settings.briefingCategories : undefined,
           language: settings.language || "en",
+          trigger: "scheduled",
         });
 
         if (!result.ok) {
           // Nothing to summarise won't change by retrying; AI failures get a
           // few spaced retries instead of one per minute all day.
-          recordFailedAttempt(attemptKey, result.reason === "no-articles");
+          recordFailedAttempt(attemptKey, result.reason !== "ai-failed");
           console.warn(`[WebDigest] Slot ${due.key} for user ${settings.userId} skipped: ${result.reason}`);
           skipped++;
           continue;
@@ -82,8 +84,17 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         );
         generated++;
       } catch (err) {
-        recordFailedAttempt(attemptKey);
-        console.error(`[WebDigest] Failed for user ${settings.userId}:`, err);
+        const planErr = unwrapPlanError(err);
+        if (planErr) {
+          recordFailedAttempt(attemptKey, true);
+          console.warn(
+            `[WebDigest] Slot ${due.key} for user ${settings.userId} skipped: ChatGPT plan (${planErr.reason})`
+          );
+          skipped++;
+        } else {
+          recordFailedAttempt(attemptKey);
+          console.error(`[WebDigest] Failed for user ${settings.userId}:`, err);
+        }
       } finally {
         inProgressUsers.delete(settings.userId);
       }

@@ -4,6 +4,7 @@ import {
   resolveChatModel,
   type ResolvedTaskModel,
 } from "@/lib/ai/registry";
+import { PlanError, unwrapPlanError } from "@/lib/ai/chatgpt-plan/errors";
 import {
   COMPACTION_THRESHOLD_RATIO,
   compactionMaxOutputTokens,
@@ -126,15 +127,22 @@ async function callSummarizer(opts: {
     throw opts.signal.reason ?? new Error("Compaction cancelled");
   }
 
-  const result = await generateText({
-    model: opts.model.model,
-    instructions: COMPACTION_INSTRUCTIONS,
-    prompt: opts.prompt,
-    maxOutputTokens: opts.maxOutputTokens,
-    abortSignal: combineSignals(opts.signal),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    ...(opts.model.providerOptions ? { providerOptions: opts.model.providerOptions as any } : {}),
-  });
+  let result;
+  try {
+    result = await generateText({
+      model: opts.model.model,
+      instructions: COMPACTION_INSTRUCTIONS,
+      prompt: opts.prompt,
+      maxOutputTokens: opts.maxOutputTokens,
+      abortSignal: combineSignals(opts.signal),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ...(opts.model.providerOptions ? { providerOptions: opts.model.providerOptions as any } : {}),
+    });
+  } catch (err) {
+    const planErr = unwrapPlanError(err);
+    if (planErr) throw planErr;
+    throw err;
+  }
 
   if (opts.signal.aborted) {
     throw opts.signal.reason ?? new Error("Compaction cancelled");
@@ -282,6 +290,8 @@ export async function runCompaction(opts: {
         effort: "low",
       });
     } catch (err) {
+      const planErr = err instanceof PlanError ? err : unwrapPlanError(err);
+      if (planErr) throw planErr;
       if (!(err instanceof AIModelNotFoundError)) {
         console.warn(
           "[Compaction] Failed to load previous reply model, falling back to selected model:",
@@ -304,6 +314,8 @@ export async function runCompaction(opts: {
         });
       } catch (err) {
         if (opts.signal.aborted) throw err;
+        const planErr = err instanceof PlanError ? err : unwrapPlanError(err);
+        if (planErr) throw planErr;
         console.warn(
           "[Compaction] Previous reply model failed, falling back to selected model in segments:",
           err

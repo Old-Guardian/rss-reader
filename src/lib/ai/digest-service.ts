@@ -2,6 +2,7 @@ import type { Prisma } from "@prisma/client";
 import { subHours } from "date-fns";
 import { prisma } from "@/lib/prisma";
 import { generateDailyDigest, type StructuredDigestResult } from "@/lib/ai/summarizer";
+import { isTaskUsingPlanModel } from "@/lib/ai/registry";
 import { formatStructuredDigest } from "@/lib/telegram/bot";
 import { UNCATEGORIZED_ID } from "@/lib/article-scope";
 import { dateKeyInTz, resolveTimezone } from "@/lib/timezone";
@@ -40,7 +41,21 @@ export type GenerateDigestResult =
       structured: StructuredDigestResult[];
       html: string;
     }
-  | { ok: false; reason: "no-articles" | "ai-failed" };
+  | { ok: false; reason: "no-articles" | "ai-failed" | "plan-skipped" };
+
+export type DigestTrigger = "manual" | "scheduled";
+
+/**
+ * Scheduled briefings never use a ChatGPT plan model: scoring uses the summary
+ * task model and writing uses the briefing task model.
+ */
+export async function isScheduledBriefingPlanBlocked(
+  userId: string
+): Promise<boolean> {
+  const summaryUsesPlan = await isTaskUsingPlanModel(userId, "summary");
+  if (summaryUsesPlan) return true;
+  return isTaskUsingPlanModel(userId, "briefing");
+}
 
 /**
  * Collect the user's recent articles, run the AI briefing pipeline and store
@@ -53,8 +68,13 @@ export async function generateAndStoreDigest(opts: {
   source: DigestSource;
   categoryIds?: string[];
   language?: string;
+  trigger?: DigestTrigger;
 }): Promise<GenerateDigestResult> {
-  const { userId, hours, source, categoryIds } = opts;
+  const { userId, hours, source, categoryIds, trigger = "manual" } = opts;
+
+  if (trigger === "scheduled" && (await isScheduledBriefingPlanBlocked(userId))) {
+    return { ok: false, reason: "plan-skipped" };
+  }
 
   const articles = await prisma.article.findMany({
     where: {

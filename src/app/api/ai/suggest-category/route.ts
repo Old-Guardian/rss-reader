@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { suggestCategories } from "@/lib/ai/summarizer";
+import { planErrorResponse } from "@/lib/ai/chatgpt-plan/http";
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const session = await auth();
@@ -35,6 +36,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
     return NextResponse.json({ data: { suggestions } });
   } catch (error) {
+    const planResponse = planErrorResponse(error);
+    if (planResponse) return planResponse;
     console.error("Suggest category error:", error);
     return NextResponse.json(
       { error: "Failed to suggest categories" },

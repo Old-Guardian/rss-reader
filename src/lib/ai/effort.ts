@@ -105,6 +105,19 @@ export function effortToProviderOptions(
   model: EffortModelInfo,
   effort: EffortLevel | null
 ): Record<string, Record<string, unknown>> | undefined {
+  if (kind === "chatgpt-plan") {
+    const openai: Record<string, unknown> = {
+      store: false,
+      forceReasoning: true,
+      systemMessageMode: "developer",
+    };
+    if (model.reasoningStyle && effort) {
+      openai.reasoningEffort = effort === "off" ? "none" : effort;
+      openai.reasoningSummary = "auto";
+    }
+    return { openai };
+  }
+
   if (!model.reasoningStyle || !effort) return undefined;
 
   if (kind === "openai") {

@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { outputTokenLimit } from "./effort";
 import { resolveTaskModel, type AITask } from "./registry";
 import { withAdditionalInstructions } from "./task-instructions-shared";
+import { PlanError, unwrapPlanError } from "./chatgpt-plan/errors";
 
 const LANGUAGE_NAMES: Record<string, string> = {
   tr: "Türkçe",
@@ -71,20 +72,27 @@ export async function runTask(
   const resolved = await resolveTaskModel(userId, task);
   if (!resolved) return null;
 
-  const result = await generateText({
-    model: resolved.model,
-    instructions: options.instructions,
-    prompt: options.prompt,
-    maxOutputTokens: outputTokenLimit(
-      resolved.effectiveKind,
-      options.maxOutputTokens,
-      resolved.effort,
-      resolved.record.maxOutput
-    ),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    ...(resolved.providerOptions ? { providerOptions: resolved.providerOptions as any } : {}),
-    abortSignal: AbortSignal.timeout(120_000),
-  });
+  let result;
+  try {
+    result = await generateText({
+      model: resolved.model,
+      instructions: options.instructions,
+      prompt: options.prompt,
+      maxOutputTokens: outputTokenLimit(
+        resolved.effectiveKind,
+        options.maxOutputTokens,
+        resolved.effort,
+        resolved.record.maxOutput
+      ),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ...(resolved.providerOptions ? { providerOptions: resolved.providerOptions as any } : {}),
+      abortSignal: AbortSignal.timeout(120_000),
+    });
+  } catch (err) {
+    const planErr = unwrapPlanError(err);
+    if (planErr) throw planErr;
+    throw err;
+  }
 
   return result.text?.trim() || null;
 }
@@ -374,6 +382,8 @@ Return ONLY JSON: {"scores":{"0":8,"1":3,"2":7,...}} where keys are article indi
         maxOutputTokens: 800,
       });
     } catch (err) {
+      const planErr = err instanceof PlanError ? err : unwrapPlanError(err);
+      if (planErr) throw planErr;
       console.warn(`[Score] Batch ${batchNum} failed, keeping default scores:`, err instanceof Error ? err.message : err);
       continue;
     }
@@ -481,6 +491,8 @@ async function generateDigestFromArticles(
       const parsed = parseDigestResponse(result);
       allItems.push(...parsed);
     } catch (err) {
+      const planErr = err instanceof PlanError ? err : unwrapPlanError(err);
+      if (planErr) throw planErr;
       console.warn(`[Digest] Batch ${batchNum} failed, skipping:`, err instanceof Error ? err.message : err);
     }
   }

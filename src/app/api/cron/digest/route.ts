@@ -4,6 +4,7 @@ import { buildAndSendDigest } from "@/lib/telegram/digest-builder";
 import { verifyCronAuth } from "@/lib/cron-auth";
 import { latestDueSlot, previousSlotAt, recordFailedAttempt, shouldAttempt } from "@/lib/schedule";
 import { resolveTimezone } from "@/lib/timezone";
+import { unwrapPlanError } from "@/lib/ai/chatgpt-plan/errors";
 
 const inProgressUsers = new Set<string>();
 
@@ -27,6 +28,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     const now = new Date();
     let sent = 0;
     let failed = 0;
+    let skipped = 0;
 
     for (const ts of users) {
       if (!ts.scheduleTimes?.length) continue;
@@ -69,10 +71,14 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           // A later slot must not resend the morning's digest: only reuse one
           // made since the previous slot, otherwise generate a fresh one.
           notBefore: previousSlotAt(ts.scheduleTimes, tz, due) ?? undefined,
+          trigger: "scheduled",
         });
 
         if (result === "sent") {
           sent++;
+        } else if (result === "plan-skipped") {
+          skipped++;
+          recordFailedAttempt(attemptKey, true);
         } else {
           failed++;
           recordFailedAttempt(attemptKey, result === "no-articles");
@@ -85,16 +91,25 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           }
         }
       } catch (err) {
-        failed++;
-        recordFailedAttempt(attemptKey);
-        console.error(`[Cron] Telegram digest failed for user ${ts.userId}:`, err);
+        const planErr = unwrapPlanError(err);
+        if (planErr) {
+          skipped++;
+          recordFailedAttempt(attemptKey, true);
+          console.warn(
+            `[Cron] Telegram digest for user ${ts.userId} skipped: ChatGPT plan (${planErr.reason})`
+          );
+        } else {
+          failed++;
+          recordFailedAttempt(attemptKey);
+          console.error(`[Cron] Telegram digest failed for user ${ts.userId}:`, err);
+        }
       } finally {
         inProgressUsers.delete(ts.userId);
       }
     }
 
     return NextResponse.json({
-      data: { sent, failed, total: users.length },
+      data: { sent, failed, skipped, total: users.length },
     });
   } catch (error) {
     console.error("Cron digest error:", error);

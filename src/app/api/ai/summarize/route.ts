@@ -3,6 +3,7 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { summarizeArticle } from "@/lib/ai/summarizer";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
+import { planErrorResponse } from "@/lib/ai/chatgpt-plan/http";
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
   const session = await auth();
@@ -72,6 +73,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
 
     return NextResponse.json({ data: { summary } });
   } catch (error) {
+    const planResponse = planErrorResponse(error);
+    if (planResponse) return planResponse;
     console.error("Summarize error:", error);
     return NextResponse.json(
       { error: "Failed to summarize article" },

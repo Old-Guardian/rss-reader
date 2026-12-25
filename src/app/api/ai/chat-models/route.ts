@@ -34,6 +34,7 @@ export async function GET(): Promise<NextResponse> {
               defaultEffort: m.defaultEffort,
               maxOutput: m.maxOutput,
               supportsTools: m.supportsTools,
+              available: m.available,
               effectiveKind: effectiveProviderKind(p.kind, p.source, p.baseUrl),
             })),
           })),

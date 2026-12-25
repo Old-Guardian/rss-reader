@@ -5,6 +5,10 @@ import { prisma } from "@/lib/prisma";
 import { lookupCapabilities, type ProviderKind } from "@/lib/ai/catalog";
 import { resolveServerCredentials } from "@/lib/ai/legacy-migration";
 import { effectiveProviderKind } from "@/lib/ai/provider-kind";
+import { CHATGPT_PLAN_KIND } from "@/lib/ai/chatgpt-plan/config";
+import { planErrorResponse } from "@/lib/ai/chatgpt-plan/http";
+import { getPlanModelForUser } from "@/lib/ai/chatgpt-plan/service";
+import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import { effortSchema, reasoningStyleSchema } from "../../helpers";
 
 const createModelSchema = z.object({
@@ -48,6 +52,61 @@ export async function POST(
         { error: "This model is already enabled for this provider" },
         { status: 409 }
       );
+    }
+
+    if (provider.kind === CHATGPT_PLAN_KIND) {
+      if (
+        parsed.contextLength !== undefined ||
+        parsed.maxOutput !== undefined ||
+        parsed.reasoningStyle !== undefined ||
+        parsed.effortValues !== undefined ||
+        parsed.supportsTools !== undefined
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "ChatGPT plan models take their context length, tools and reasoning levels from the plan and catalog.",
+          },
+          { status: 400 }
+        );
+      }
+      const rl = await checkRateLimit(`ai:models:${session.user.id}`, 20, 60);
+      if (!rl.allowed) {
+        return NextResponse.json(
+          { error: "Rate limit exceeded. Try again later." },
+          { status: 429, headers: rateLimitHeaders(rl, 20) }
+        );
+      }
+      try {
+        const { planModel, capabilities } = await getPlanModelForUser(
+          session.user.id,
+          providerId,
+          parsed.modelId
+        );
+        const created = await prisma.aIModel.create({
+          data: {
+            providerId,
+            modelId: parsed.modelId,
+            displayName: parsed.displayName || planModel.displayName,
+            contextLength: capabilities.contextLength,
+            maxOutput: capabilities.maxOutput,
+            reasoningStyle: capabilities.reasoningStyle,
+            effortValues: capabilities.effortValues,
+            supportsTools: capabilities.supportsTools,
+            capabilitySource: "plan",
+            defaultEffort: parsed.defaultEffort ?? capabilities.defaultEffort,
+            available: true,
+          },
+        });
+        return NextResponse.json(
+          { data: { ...created, matchedCatalog: true } },
+          { status: 201 }
+        );
+      } catch (error) {
+        const planResponse = planErrorResponse(error);
+        if (planResponse) return planResponse;
+        throw error;
+      }
     }
 
     let lookupBaseUrl = provider.baseUrl;

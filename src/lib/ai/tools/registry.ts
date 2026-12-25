@@ -66,12 +66,27 @@ export function buildToolSet(
   filter?: {
     kind?: ToolKind;
     allowedNames?: ReadonlySet<string> | readonly string[];
+    namespace?: { name: string; description: string };
   }
 ): ToolSet {
   const defs = getToolDefinitions(filter);
   const tools: ToolSet = {};
   for (const def of defs) {
-    tools[def.name] = wrapToolForGate(ctx, def, def.create(ctx));
+    const toolObj = wrapToolForGate(ctx, def, def.create(ctx));
+    if (filter?.namespace) {
+      const existing =
+        (toolObj.providerOptions as
+          | Record<string, Record<string, unknown>>
+          | undefined) ?? {};
+      toolObj.providerOptions = {
+        ...existing,
+        openai: {
+          ...(existing.openai ?? {}),
+          namespace: filter.namespace,
+        },
+      };
+    }
+    tools[def.name] = toolObj;
   }
   return tools;
 }

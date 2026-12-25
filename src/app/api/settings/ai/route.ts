@@ -3,6 +3,7 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
 import { CUSTOM_INSTRUCTIONS_MAX } from "@/lib/ai/agents-shared";
+import { isTaskUsingPlanModel } from "@/lib/ai/registry";
 
 const aiSettingsSchema = z.object({
   autoSummarize: z.boolean().optional(),
@@ -32,6 +33,14 @@ export async function GET(): Promise<NextResponse> {
     const aiSettings = await prisma.aISettings.findUnique({
       where: { userId },
     });
+    let scheduledBriefingPlanBlocked = false;
+    try {
+      scheduledBriefingPlanBlocked =
+        (await isTaskUsingPlanModel(userId, "summary")) ||
+        (await isTaskUsingPlanModel(userId, "briefing"));
+    } catch {
+      /* leave false if task settings cannot be read */
+    }
 
     const defaults = {
       autoSummarize: false,
@@ -42,6 +51,7 @@ export async function GET(): Promise<NextResponse> {
       briefingTimezone: "Europe/Istanbul",
       briefingHours: 24,
       briefingCategories: [],
+      scheduledBriefingPlanBlocked,
     };
 
     if (!aiSettings) {
@@ -58,6 +68,7 @@ export async function GET(): Promise<NextResponse> {
         briefingTimezone: aiSettings.briefingTimezone,
         briefingHours: aiSettings.briefingHours,
         briefingCategories: aiSettings.briefingCategories,
+        scheduledBriefingPlanBlocked,
       },
     });
   } catch (error) {

@@ -1,7 +1,11 @@
 import { prisma } from "@/lib/prisma";
 import { sendMessage } from "@/lib/telegram/bot";
 import type { StructuredDigestResult } from "@/lib/ai/summarizer";
-import { generateAndStoreDigest, userTodayKey } from "@/lib/ai/digest-service";
+import {
+  generateAndStoreDigest,
+  userTodayKey,
+  type DigestTrigger,
+} from "@/lib/ai/digest-service";
 
 interface DigestUserContext {
   userId: string;
@@ -9,6 +13,7 @@ interface DigestUserContext {
   language: string;
   /** Only reuse a digest created at/after this instant; otherwise generate. */
   notBefore?: Date;
+  trigger?: DigestTrigger;
 }
 
 function esc(text: string): string {
@@ -75,12 +80,17 @@ function formatSingleBriefItem(
   return lines.join("\n");
 }
 
-export type SendDigestResult = "sent" | "no-articles" | "ai-failed" | "send-failed";
+export type SendDigestResult =
+  | "sent"
+  | "no-articles"
+  | "ai-failed"
+  | "send-failed"
+  | "plan-skipped";
 
 export async function buildAndSendDigest(
   ctx: DigestUserContext
 ): Promise<SendDigestResult> {
-  const { userId, chatId, language, notBefore } = ctx;
+  const { userId, chatId, language, notBefore, trigger = "manual" } = ctx;
   const date = await userTodayKey(userId);
 
   const latestDigest = await prisma.digest.findFirst({
@@ -96,7 +106,13 @@ export async function buildAndSendDigest(
   let results = latestDigest?.structured as unknown as StructuredDigestResult[] | undefined;
   if (!Array.isArray(results) || results.length === 0) {
     // Nothing generated today yet — build one now instead of failing.
-    const generated = await generateAndStoreDigest({ userId, hours: 24, source: "telegram", language });
+    const generated = await generateAndStoreDigest({
+      userId,
+      hours: 24,
+      source: "telegram",
+      language,
+      trigger,
+    });
     if (!generated.ok) {
       console.log(`[TelegramDigest] No digest for ${userId}: ${generated.reason}`);
       return generated.reason;
