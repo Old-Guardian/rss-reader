@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getBot } from "@/lib/telegram/bot";
 import { prisma } from "@/lib/prisma";
 import { buildAndSendDigest } from "@/lib/telegram/digest-builder";
+import { unwrapPlanError } from "@/lib/ai/chatgpt-plan/errors";
 import { verifyCronAuth } from "@/lib/cron-auth";
 
 export async function POST(req: NextRequest): Promise<NextResponse> {
@@ -164,11 +165,22 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       await bot.telegram.sendMessage(chatId, "⏳ Preparing daily briefing...");
 
       const language = settings.user.aiSettings?.language || "tr";
-      const result = await buildAndSendDigest({
-        userId: settings.userId,
-        chatId: chatId.toString(),
-        language,
-      });
+      let result;
+      try {
+        result = await buildAndSendDigest({
+          userId: settings.userId,
+          chatId: chatId.toString(),
+          language,
+          trigger: "manual",
+        });
+      } catch (err) {
+        const planErr = unwrapPlanError(err);
+        if (planErr) {
+          await bot.telegram.sendMessage(chatId, planErr.userMessage);
+          return;
+        }
+        throw err;
+      }
 
       if (result === "no-articles") {
         await bot.telegram.sendMessage(chatId, "No new articles in the last 24 hours to brief on.");

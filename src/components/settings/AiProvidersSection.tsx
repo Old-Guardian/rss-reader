@@ -5,7 +5,10 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  ExternalLink,
   Loader2,
+  LogIn,
+  LogOut,
   Pencil,
   Plus,
   RefreshCw,
@@ -38,11 +41,455 @@ import { Note, PasswordInput, Select, SettingsCard, StatusBadge } from "./primit
 import {
   formatContext,
   KIND_META,
+  TASK_META,
   type ModelDTO,
+  type PlanStatus,
   type ProviderDTO,
   type ProviderKind,
   type ReasoningStyle,
 } from "./ai-types";
+
+
+const PLAN_STATUS_META: Record<
+  PlanStatus,
+  { label: string; tone: "neutral" | "info" | "success" | "warning" | "danger" }
+> = {
+  not_connected: { label: "Not connected", tone: "neutral" },
+  awaiting_callback: { label: "Waiting for pasted URL", tone: "info" },
+  connected: { label: "Connected", tone: "success" },
+  needs_reconnect: { label: "Needs reconnecting", tone: "warning" },
+  paused: { label: "Paused", tone: "warning" },
+};
+
+function ChatGPTPlanCard({
+  provider,
+  testing,
+  test,
+  onTest,
+  onManage,
+  onDelete,
+  onChanged,
+}: {
+  provider: ProviderDTO | null;
+  testing: boolean;
+  test?: { ok: boolean; text: string; detail?: string };
+  onTest: (provider: ProviderDTO) => void;
+  onManage: (provider: ProviderDTO) => void;
+  onDelete: (provider: ProviderDTO) => void;
+  onChanged: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState<"authorize" | "callback" | "disconnect" | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [callbackUrl, setCallbackUrl] = useState("");
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+
+  const status: PlanStatus = provider?.plan?.status ?? "not_connected";
+  const statusMeta = PLAN_STATUS_META[status];
+  // A reconnect also waits for the pasted URL, while the status stays
+  // "needs_reconnect".
+  const awaitingUrl =
+    Boolean(provider?.plan?.pendingExpiresAt) &&
+    status !== "paused" &&
+    status !== "connected";
+  const usageUrl = provider?.plan?.usageUrl ?? "https://chatgpt.com/settings/usage";
+
+  async function beginSignIn() {
+    if (busy) return;
+    setError(null);
+    const tab =
+      typeof window !== "undefined" ? window.open("about:blank", "_blank") : null;
+    setBusy("authorize");
+    try {
+      let providerId = provider?.id ?? null;
+      if (!providerId) {
+        const createRes = await fetch("/api/ai/providers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind: "chatgpt-plan", name: "ChatGPT plan" }),
+        });
+        const created = await createRes.json().catch(() => ({}));
+        if (!createRes.ok || !created.data?.id) {
+          tab?.close();
+          setError(created.error || "Couldn't create the ChatGPT plan provider");
+          return;
+        }
+        providerId = created.data.id as string;
+        await onChanged();
+      }
+      const res = await fetch(`/api/ai/providers/${providerId}/plan/authorize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.data?.url) {
+        tab?.close();
+        setError(d.error || "Couldn't start ChatGPT sign-in");
+        await onChanged();
+        return;
+      }
+      if (tab) {
+        try {
+          tab.opener = null;
+        } catch {
+          /* ignore */
+        }
+        tab.location.href = d.data.url;
+      } else {
+        window.location.href = d.data.url;
+      }
+      await onChanged();
+    } catch {
+      tab?.close();
+      setError("Couldn't reach the server");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function submitCallback(e: React.FormEvent) {
+    e.preventDefault();
+    if (!provider || busy) return;
+    const url = callbackUrl.trim();
+    if (!url) {
+      setError("Paste the full callback URL first.");
+      return;
+    }
+    setError(null);
+    setBusy("callback");
+    try {
+      const res = await fetch(`/api/ai/providers/${provider.id}/plan/callback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(d.error || "Couldn't finish sign-in");
+        return;
+      }
+      setCallbackUrl("");
+      toast.success("ChatGPT plan connected");
+      await onChanged();
+    } catch {
+      setError("Couldn't reach the server");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function disconnect() {
+    if (!provider || busy) return;
+    setError(null);
+    setBusy("disconnect");
+    try {
+      const res = await fetch(`/api/ai/providers/${provider.id}/plan/disconnect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(d.error || "Couldn't disconnect");
+        return;
+      }
+      if (d.data?.confirmed) {
+        toast.success("Disconnected from ChatGPT");
+      } else {
+        toast.warning(
+          d.data?.message ||
+            "Local tokens were removed, but revocation could not be confirmed."
+        );
+      }
+      setConfirmDisconnect(false);
+      await onChanged();
+    } catch {
+      setError("Couldn't reach the server");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <>
+      <SettingsCard
+        title="ChatGPT plan"
+        description="Use your ChatGPT plan for conversations and tasks instead of an API key. Usage counts against your ChatGPT plan, which is shared with your other apps."
+        action={<StatusBadge tone={statusMeta.tone}>{statusMeta.label}</StatusBadge>}
+      >
+        <div className="space-y-4 py-4">
+          {status === "paused" && (
+            <Note tone="warning">
+              ChatGPT plan connections only work when this instance has exactly one
+              user. This instance has more than one user, so the connection is paused.
+              Remove extra users and it resumes automatically.
+            </Note>
+          )}
+
+          {status === "needs_reconnect" && (
+            <Note tone="warning">
+              This ChatGPT plan connection needs to be reconnected. Choose Continue
+              with ChatGPT to sign in again.
+            </Note>
+          )}
+
+          {awaitingUrl && (
+            <div className="space-y-2.5">
+              <Note tone="info">
+                The ChatGPT sign-in page was opened in another tab. After you approve,
+                the browser tries to open{" "}
+                <code className="font-mono">http://127.0.0.1:1455</code> and shows an
+                error page — that is expected. Copy the full URL from the address bar
+                and paste it below.
+              </Note>
+              <form onSubmit={submitCallback} className="space-y-2">
+                <label
+                  htmlFor="chatgpt-plan-callback"
+                  className="block text-sm font-medium text-foreground"
+                >
+                  Callback URL
+                </label>
+                <Input
+                  id="chatgpt-plan-callback"
+                  value={callbackUrl}
+                  onChange={(e) => setCallbackUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:1455/auth/callback?..."
+                  className="font-mono text-[12px]"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <div className="flex flex-wrap gap-2">
+                  <Button type="submit" disabled={busy !== null || !callbackUrl.trim()}>
+                    {busy === "callback" ? (
+                      <Loader2 className="animate-spin" aria-hidden />
+                    ) : (
+                      <LogIn aria-hidden />
+                    )}
+                    Finish sign-in
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={beginSignIn}
+                    disabled={busy !== null}
+                  >
+                    Start over
+                  </Button>
+                </div>
+              </form>
+              {provider?.plan?.pendingExpiresAt && (
+                <p className="text-[12px] text-muted-foreground">
+                  This sign-in attempt expires at{" "}
+                  {new Date(provider.plan.pendingExpiresAt).toLocaleTimeString([], {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                  })}
+                  .
+                </p>
+              )}
+            </div>
+          )}
+
+          {status === "not_connected" && (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-[13px] text-muted-foreground">
+                {provider?.plan?.issuedClientRegistered
+                  ? "Sign in again with your ChatGPT account to use your plan."
+                  : "Sign in with your ChatGPT account to use your plan without an API key."}
+              </p>
+              <Button onClick={beginSignIn} disabled={busy !== null}>
+                {busy === "authorize" ? (
+                  <Loader2 className="animate-spin" aria-hidden />
+                ) : (
+                  <LogIn aria-hidden />
+                )}
+                Continue with ChatGPT
+              </Button>
+            </div>
+          )}
+
+          {status === "connected" && provider && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                onClick={() => onManage(provider)}
+                disabled={busy !== null}
+              >
+                <Cpu aria-hidden />
+                Models
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => onTest(provider)}
+                disabled={testing || provider.models.length === 0}
+              >
+                {testing ? (
+                  <Loader2 className="animate-spin" aria-hidden />
+                ) : (
+                  <Zap aria-hidden />
+                )}
+                Test
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => setConfirmDisconnect(true)}
+                disabled={busy !== null}
+              >
+                <LogOut aria-hidden />
+                Disconnect
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => onDelete(provider)}
+                disabled={busy !== null}
+              >
+                <Trash2 aria-hidden />
+                Remove
+              </Button>
+            </div>
+          )}
+
+          {status === "needs_reconnect" && !awaitingUrl && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button onClick={beginSignIn} disabled={busy !== null}>
+                {busy === "authorize" ? (
+                  <Loader2 className="animate-spin" aria-hidden />
+                ) : (
+                  <LogIn aria-hidden />
+                )}
+                Continue with ChatGPT
+              </Button>
+            </div>
+          )}
+
+          {status === "paused" && provider && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                onClick={() => setConfirmDisconnect(true)}
+                disabled={busy !== null}
+              >
+                <LogOut aria-hidden />
+                Disconnect
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => onDelete(provider)}
+                disabled={busy !== null}
+              >
+                <Trash2 aria-hidden />
+                Remove
+              </Button>
+            </div>
+          )}
+
+          {provider && status !== "connected" && status !== "paused" && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => onDelete(provider)}
+              disabled={busy !== null}
+            >
+              <Trash2 aria-hidden />
+              Remove
+            </Button>
+          )}
+
+          {provider && provider.models.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {provider.models.map((m) => (
+                <span
+                  key={m.id}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground"
+                >
+                  {m.displayName || m.modelId}
+                  {m.contextLength && (
+                    <span className="text-muted-foreground">
+                      {formatContext(m.contextLength)}
+                    </span>
+                  )}
+                  {!m.available && (
+                    <span className="text-amber-600 dark:text-amber-400">
+                      unavailable
+                    </span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {test && (
+            <Note tone={test.ok ? "success" : "danger"}>
+              <span className="flex items-center gap-2 font-medium">
+                {test.ok ? (
+                  <CheckCircle2 size={14} aria-hidden />
+                ) : (
+                  <AlertTriangle size={14} aria-hidden />
+                )}
+                {test.text}
+              </span>
+              {test.detail && (
+                <span className="mt-1 block opacity-80">“{test.detail}”</span>
+              )}
+            </Note>
+          )}
+
+          {error && <Note tone="danger">{error}</Note>}
+
+          <p className="text-[12px] text-muted-foreground">
+            Usage counts against your ChatGPT plan, which is shared with your other
+            apps.{" "}
+            <a
+              href={usageUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 underline hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 rounded"
+            >
+              View ChatGPT usage
+              <ExternalLink size={11} aria-hidden />
+            </a>
+          </p>
+        </div>
+      </SettingsCard>
+
+      <ConfirmDialog
+        open={confirmDisconnect}
+        title="Disconnect ChatGPT plan?"
+        description="This removes the saved tokens from Feed2040 and tries to revoke access. Your registration, models, tasks and agents are kept so you can reconnect later."
+        confirmLabel="Disconnect"
+        loading={busy === "disconnect"}
+        onCancel={() => setConfirmDisconnect(false)}
+        onConfirm={disconnect}
+      />
+    </>
+  );
+}
+
+
+function describePlanDelete(provider: ProviderDTO): string {
+  const taskLabels = (provider.plan?.affectedTasks ?? []).map(
+    (task) => TASK_META.find((meta) => meta.task === task)?.label ?? task
+  );
+  const agents = provider.plan?.affectedAgents ?? [];
+  const parts = [
+    'Remove "ChatGPT plan"? Access is revoked first, then its models and settings are deleted.',
+  ];
+  if (taskLabels.length > 0) {
+    parts.push(`These tasks will use another model: ${taskLabels.join(", ")}.`);
+  }
+  if (agents.length > 0) {
+    parts.push(`These agents will use another model: ${agents.map((a) => a.name).join(", ")}.`);
+  }
+  if (taskLabels.length === 0 && agents.length === 0) {
+    parts.push("No tasks or agents use this provider's models.");
+  }
+  parts.push(
+    "If revocation cannot be confirmed, local tokens are still removed; remove Feed2040 in ChatGPT settings if it still has access."
+  );
+  return parts.join(" ");
+}
 
 export function AiProvidersSection({
   providers,
@@ -65,6 +512,8 @@ export function AiProvidersSection({
   const activeManaging = managing
     ? providers.find((p) => p.id === managing.id) ?? null
     : null;
+  const planProvider = providers.find((p) => p.kind === "chatgpt-plan") ?? null;
+  const apiProviders = providers.filter((p) => p.kind !== "chatgpt-plan");
 
   async function runTest(provider: ProviderDTO) {
     setTestingId(provider.id);
@@ -117,7 +566,18 @@ export function AiProvidersSection({
       });
       const d = await res.json().catch(() => ({}));
       if (res.ok) {
-        toast.success(`Removed ${deleting.name}`);
+        if (deleting.kind === "chatgpt-plan") {
+          if (d.data?.revoked === false) {
+            toast.warning(
+              d.data.message ||
+                "Removed, but the authorization could not be revoked. Remove Feed2040 in ChatGPT settings if it still has access."
+            );
+          } else {
+            toast.success("Removed ChatGPT plan");
+          }
+        } else {
+          toast.success(`Removed ${deleting.name}`);
+        }
         setDeleting(null);
         await onChanged();
       } else {
@@ -132,6 +592,16 @@ export function AiProvidersSection({
 
   return (
     <>
+      <ChatGPTPlanCard
+        provider={planProvider}
+        testing={testingId === planProvider?.id}
+        test={planProvider ? testResults[planProvider.id] : undefined}
+        onTest={runTest}
+        onManage={(p) => setManaging(p)}
+        onDelete={(p) => setDeleting(p)}
+        onChanged={onChanged}
+      />
+
       <SettingsCard
         title="Providers"
         description="Connect one or more AI providers and enable the models you want to use."
@@ -148,14 +618,14 @@ export function AiProvidersSection({
           </Button>
         }
       >
-        {providers.length === 0 ? (
+        {apiProviders.length === 0 ? (
           <div className="py-8 text-center">
             <p className="text-sm text-muted-foreground">
-              No providers configured yet. Add an OpenAI, Anthropic, or OpenAI-compatible provider to get started.
+              No API-key providers configured yet. Add an OpenAI, Anthropic, or OpenAI-compatible provider, or use the ChatGPT plan above.
             </p>
           </div>
         ) : (
-          providers.map((provider) => {
+          apiProviders.map((provider) => {
             const isServer = provider.source === "server";
             const test = testResults[provider.id];
             const kindLabel = KIND_META[provider.kind]?.label ?? provider.kind;
@@ -311,9 +781,11 @@ export function AiProvidersSection({
         open={Boolean(deleting)}
         title="Remove provider"
         description={
-          deleting
-            ? `Remove "${deleting.name}" and its ${deleting.models.length} enabled model(s)? Any tasks assigned to those models will fall back to your remaining defaults.`
-            : ""
+          deleting?.kind === "chatgpt-plan"
+            ? describePlanDelete(deleting)
+            : deleting
+              ? `Remove "${deleting.name}" and its ${deleting.models.length} enabled model(s)? Any tasks assigned to those models will fall back to your remaining defaults.`
+              : ""
         }
         confirmLabel="Remove"
         variant="danger"
@@ -548,6 +1020,12 @@ function ManageModelsDialog({
   onChanged: () => Promise<void>;
 }) {
   const [available, setAvailable] = useState<string[]>([]);
+  const [availableDetails, setAvailableDetails] = useState<
+    Record<
+      string,
+      { displayName: string; contextWindow: number | null; reasoningEfforts: string[] }
+    >
+  >({});
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -556,6 +1034,7 @@ function ManageModelsDialog({
   const [editingModel, setEditingModel] = useState<ModelDTO | null>(null);
 
   const enabledByModelId = new Map(provider.models.map((m) => [m.modelId, m]));
+  const isPlan = provider.kind === "chatgpt-plan";
 
   const loadAvailable = useCallback(async () => {
     setLoadingList(true);
@@ -565,6 +1044,36 @@ function ManageModelsDialog({
       const d = await res.json().catch(() => ({}));
       if (res.ok && Array.isArray(d.data?.models)) {
         setAvailable(d.data.models);
+        const details: Record<
+          string,
+          { displayName: string; contextWindow: number | null; reasoningEfforts: string[] }
+        > = {};
+        if (Array.isArray(d.data.details)) {
+          for (const detail of d.data.details as Array<{
+            slug?: unknown;
+            displayName?: unknown;
+            contextWindow?: unknown;
+            reasoningEfforts?: unknown;
+          }>) {
+            if (typeof detail.slug !== "string") continue;
+            details[detail.slug] = {
+              displayName:
+                typeof detail.displayName === "string"
+                  ? detail.displayName
+                  : detail.slug,
+              contextWindow:
+                typeof detail.contextWindow === "number"
+                  ? detail.contextWindow
+                  : null,
+              reasoningEfforts: Array.isArray(detail.reasoningEfforts)
+                ? detail.reasoningEfforts.filter(
+                    (v): v is string => typeof v === "string"
+                  )
+                : [],
+            };
+          }
+        }
+        setAvailableDetails(details);
       } else {
         setListError(d.error || "Couldn't load available models");
       }
@@ -641,7 +1150,9 @@ function ManageModelsDialog({
         <DialogHeader>
           <DialogTitle>Manage models — {provider.name}</DialogTitle>
           <DialogDescription>
-            Capabilities are pulled from the models.dev catalog and can be overridden per model.
+            {isPlan
+              ? "Models available on your ChatGPT plan. Context length, tools and reasoning levels come from the plan and the model catalog."
+              : "Capabilities are pulled from the models.dev catalog and can be overridden per model."}
           </DialogDescription>
         </DialogHeader>
 
@@ -673,9 +1184,15 @@ function ManageModelsDialog({
                               </span>
                             )}
                             <StatusBadge
-                              tone={m.capabilitySource === "manual" ? "warning" : "neutral"}
+                              tone={
+                                !m.available
+                                  ? "warning"
+                                  : m.capabilitySource === "manual"
+                                    ? "warning"
+                                    : "neutral"
+                              }
                             >
-                              {m.capabilitySource}
+                              {!m.available ? "unavailable" : m.capabilitySource}
                             </StatusBadge>
                           </div>
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-muted-foreground">
@@ -701,13 +1218,15 @@ function ManageModelsDialog({
                           </div>
                         </div>
                         <div className="flex items-center gap-1">
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            onClick={() => setEditingModel(isEditing ? null : m)}
-                          >
-                            {isEditing ? "Close" : "Edit"}
-                          </Button>
+                          {!isPlan && (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={() => setEditingModel(isEditing ? null : m)}
+                            >
+                              {isEditing ? "Close" : "Edit"}
+                            </Button>
+                          )}
                           <Button
                             variant="ghost"
                             size="icon-xs"
@@ -719,7 +1238,7 @@ function ManageModelsDialog({
                           </Button>
                         </div>
                       </div>
-                      {isEditing && (
+                      {isEditing && !isPlan && (
                         <ModelCapabilityEditor
                           model={m}
                           onSaved={async () => {
@@ -737,6 +1256,7 @@ function ManageModelsDialog({
           </div>
 
           {/* Add manually */}
+          {!isPlan && (
           <div className="space-y-2">
             <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               Add by model ID
@@ -769,6 +1289,7 @@ function ManageModelsDialog({
               </Button>
             </form>
           </div>
+          )}
 
           {/* Available models from provider */}
           <div className="space-y-2">
@@ -822,6 +1343,7 @@ function ManageModelsDialog({
                   {filteredAvailable.slice(0, 200).map((modelId) => {
                     const enabled = enabledByModelId.get(modelId);
                     const busy = busyId === modelId;
+                    const detail = availableDetails[modelId];
                     return (
                       <li
                         key={modelId}
@@ -831,13 +1353,32 @@ function ManageModelsDialog({
                           type="checkbox"
                           checked={Boolean(enabled)}
                           disabled={busy}
+                          aria-label={
+                            detail?.displayName
+                              ? `${detail.displayName} (${modelId})`
+                              : modelId
+                          }
                           onChange={() =>
                             enabled ? disableModel(enabled) : enableModel(modelId)
                           }
                           className="h-4 w-4 rounded border-input accent-primary"
                         />
-                        <span className="min-w-0 flex-1 truncate font-mono">
-                          {modelId}
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate">
+                            {detail?.displayName || modelId}
+                          </span>
+                          {(detail?.displayName || detail?.contextWindow) && (
+                            <span className="block truncate font-mono text-[11px] text-muted-foreground">
+                              {detail?.displayName ? modelId : ""}
+                              {detail?.displayName && detail?.contextWindow ? " · " : ""}
+                              {detail?.contextWindow
+                                ? `${formatContext(detail.contextWindow)} context`
+                                : ""}
+                              {detail?.reasoningEfforts?.length
+                                ? ` · reasoning: ${detail.reasoningEfforts.join(", ")}`
+                                : ""}
+                            </span>
+                          )}
                         </span>
                         {busy && <Loader2 className="animate-spin" size={13} aria-hidden />}
                       </li>

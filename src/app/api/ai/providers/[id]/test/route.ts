@@ -7,6 +7,7 @@ import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import { getLanguageModel } from "@/lib/ai/registry";
 import { resolveEffectiveProviderKind } from "@/lib/ai/legacy-migration";
 import { effortToProviderOptions, outputTokenLimit, resolveEffort } from "@/lib/ai/effort";
+import { planErrorResponse } from "@/lib/ai/chatgpt-plan/http";
 
 const testSchema = z.object({
   modelId: z.string().trim().min(1).optional(),
@@ -100,6 +101,8 @@ export async function POST(
         { status: 400 }
       );
     }
+    const planResponse = planErrorResponse(error);
+    if (planResponse) return planResponse;
     const msg = error instanceof Error ? error.message : "Unknown error";
     return NextResponse.json({ error: `Test failed: ${msg}` }, { status: 502 });
   }

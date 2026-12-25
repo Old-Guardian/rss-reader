@@ -3,6 +3,8 @@ import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { encryptSecret } from "@/lib/settings";
+import { CHATGPT_PLAN_KIND } from "@/lib/ai/chatgpt-plan/config";
+import { disconnectPlan } from "@/lib/ai/chatgpt-plan/service";
 import {
   normalizeBaseUrlInput,
   serializeProvider,
@@ -45,6 +47,16 @@ export async function PATCH(
       return NextResponse.json(
         { error: "Server default provider credentials cannot be modified" },
         { status: 403 }
+      );
+    }
+
+    if (
+      existing.kind === CHATGPT_PLAN_KIND &&
+      (parsed.baseUrl !== undefined || parsed.apiKey !== undefined)
+    ) {
+      return NextResponse.json(
+        { error: "ChatGPT plan providers do not use a base URL or API key" },
+        { status: 400 }
       );
     }
 
@@ -109,7 +121,7 @@ export async function DELETE(
   try {
     const existing = await prisma.aIProvider.findFirst({
       where: { id, userId: session.user.id },
-      select: { id: true, source: true },
+      select: { id: true, source: true, kind: true },
     });
     if (!existing) {
       return NextResponse.json({ error: "Provider not found" }, { status: 404 });
@@ -119,6 +131,23 @@ export async function DELETE(
         { error: "Server default providers cannot be deleted" },
         { status: 403 }
       );
+    }
+
+    if (existing.kind === CHATGPT_PLAN_KIND) {
+      let revoked = false;
+      let message =
+        "Removed the ChatGPT plan provider, but the authorization could not be revoked. Remove Feed2040 in ChatGPT settings if it still has access.";
+      try {
+        const disconnect = await disconnectPlan(session.user.id, existing.id);
+        revoked = disconnect.confirmed;
+        message = disconnect.message;
+      } catch (err) {
+        console.error("Revoke ChatGPT plan before delete failed:", err);
+      }
+      await prisma.aIProvider.delete({ where: { id: existing.id } });
+      return NextResponse.json({
+        data: { deleted: true, revoked, message },
+      });
     }
 
     await prisma.aIProvider.delete({ where: { id: existing.id } });

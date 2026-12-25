@@ -38,6 +38,7 @@ import { buildToolSet, isKnownTool } from "@/lib/ai/tools/registry";
 import { decideToolCall } from "@/lib/ai/tools/approvals";
 import { createToolContext, type ToolContext } from "@/lib/ai/tools/types";
 import { appendMissingApprovalResults } from "./recovery";
+import { PLAN_TOOL_NAMESPACE } from "@/lib/ai/chatgpt-plan/config";
 
 const TOOL_SCHEMA_TOKENS = 1_000;
 
@@ -184,8 +185,15 @@ export function startAssistantReply(
 
   let tools: ToolSet | undefined;
   let forceToolChoiceNone = false;
+  const planNamespace =
+    resolved.effectiveKind === "chatgpt-plan"
+      ? PLAN_TOOL_NAMESPACE
+      : undefined;
   if (opts.toolsEnabled) {
-    tools = buildToolSet(toolContext, { allowedNames: allowedToolNames });
+    tools = buildToolSet(toolContext, {
+      allowedNames: allowedToolNames,
+      ...(planNamespace ? { namespace: planNamespace } : {}),
+    });
   } else if (opts.modelSupportsTools) {
     // A continuation can carry tool calls/results from the reply being resumed
     // even though the agent now has no tools. Keep just the definitions the
@@ -195,7 +203,10 @@ export function startAssistantReply(
       (name) => isKnownTool(name)
     );
     if (needed.length > 0) {
-      tools = buildToolSet(toolContext, { allowedNames: new Set(needed) });
+      tools = buildToolSet(toolContext, {
+        allowedNames: new Set(needed),
+        ...(planNamespace ? { namespace: planNamespace } : {}),
+      });
       forceToolChoiceNone = true;
     }
   }

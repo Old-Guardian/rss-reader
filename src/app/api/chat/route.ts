@@ -60,6 +60,7 @@ import {
 import {
   generateConversationTitle,
 } from "@/lib/ai/conversation/title";
+import { planErrorResponse } from "@/lib/ai/chatgpt-plan/http";
 
 const MAX_USER_CHARS = 20_000;
 const MAX_ARTICLES_PER_MESSAGE = 10;
@@ -589,6 +590,8 @@ async function handleChatRequest(
       if (err instanceof AIModelNotFoundError) {
         return NextResponse.json({ error: "Model not found" }, { status: 404 });
       }
+      const planResponse = planErrorResponse(err);
+      if (planResponse) return planResponse;
       const msg = err instanceof Error ? err.message : "Failed to load AI model";
       return NextResponse.json({ error: msg }, { status: 503 });
     }
@@ -855,6 +858,8 @@ async function handleChatRequest(
         };
       } catch (err) {
         if (!controller.signal.aborted) {
+          const planResponse = planErrorResponse(err);
+          if (planResponse) return planResponse;
           console.error(
             "[Chat] Automatic compaction failed, falling back to omitting older turns:",
             err
@@ -1197,6 +1202,8 @@ async function handleChatRequest(
     if (err instanceof AnswerConflictError) {
       return NextResponse.json({ error: err.message }, { status: 409 });
     }
+    const planResponse = planErrorResponse(err);
+    if (planResponse) return planResponse;
     console.error("[Chat] Error starting generation:", err);
     const msg = err instanceof Error ? err.message : "Failed to start conversation";
     return NextResponse.json({ error: msg }, { status: 500 });
@@ -1432,6 +1439,8 @@ async function handleAnswer(
             { status: 409 }
           );
         }
+        const planResponse = planErrorResponse(err);
+        if (planResponse) return planResponse;
         const msg =
           err instanceof Error ? err.message : "Failed to load the original model";
         return NextResponse.json({ error: msg }, { status: 503 });
@@ -2029,6 +2038,8 @@ async function handleAnswer(
       streamStarted = true;
       return response;
     } catch (err) {
+      const planResponse = planErrorResponse(err);
+      if (planResponse) return planResponse;
       console.error("[Answer] Failed to continue after approval:", err);
       const msg =
         err instanceof Error
@@ -2054,6 +2065,8 @@ async function handleAnswer(
     if (err instanceof AnswerConflictError) {
       return NextResponse.json({ error: err.message }, { status: 409 });
     }
+    const planResponse = planErrorResponse(err);
+    if (planResponse) return planResponse;
     console.error("[Answer] Error handling approval:", err);
     const msg =
       err instanceof Error ? err.message : "Failed to handle approval";

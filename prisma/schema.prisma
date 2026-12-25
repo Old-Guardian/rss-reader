@@ -394,13 +394,14 @@ model AIProvider {
   id      String  @id @default(cuid())
   userId  String
   name    String
-  kind    String  // "openai" | "anthropic" | "openai-compatible"
+  kind    String  // "openai" | "anthropic" | "openai-compatible" | "chatgpt-plan"
   source  String  @default("user") // "user" | "server"
   baseUrl String?
   apiKey  String? @db.Text // AES-256-GCM encrypted, same scheme as settings.ts
 
   user   User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   models AIModel[]
+  planConnection ChatGPTPlanConnection?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -418,8 +419,9 @@ model AIModel {
   reasoningStyle   String?  // null | "effort" | "budget" | "toggle"
   effortValues     String[] @default([])
   supportsTools    Boolean  @default(false)
-  capabilitySource String   @default("catalog") // "catalog" | "manual"
+  capabilitySource String   @default("catalog") // "catalog" | "manual" | "plan"
   defaultEffort    String   @default("medium") // "off" | "low" | "medium" | "high"
+  available        Boolean  @default(true) // false when a ChatGPT plan no longer lists this model
 
   provider              AIProvider               @relation(fields: [providerId], references: [id], onDelete: Cascade)
   taskSettings          AITaskSetting[]
@@ -431,6 +433,29 @@ model AIModel {
   updatedAt DateTime @updatedAt
 
   @@unique([providerId, modelId])
+}
+
+model ChatGPTPlanConnection {
+  id                   String    @id @default(cuid())
+  providerId           String    @unique
+  status               String    @default("disconnected") // "connected" | "needs_reconnect" | "disconnected"
+  clientId             String?   @db.Text // AES-256-GCM encrypted issued OAuth client ID
+  subject              String?   @db.Text // AES-256-GCM encrypted account subject
+  hostId               String?   // ext_agent_host_id (urn:uuid:...)
+  accessToken          String?   @db.Text // AES-256-GCM encrypted
+  refreshToken         String?   @db.Text // AES-256-GCM encrypted
+  idToken              String?   @db.Text // AES-256-GCM encrypted
+  accessTokenExpiresAt DateTime?
+  scopes               String[]  @default([])
+  pendingSignIn        String?   @db.Text // AES-256-GCM encrypted pending authorization
+  pendingExpiresAt     DateTime?
+  revision             Int       @default(0) // bumped when a disconnect/start invalidates in-flight work
+  connectedAt          DateTime?
+
+  provider AIProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
 model AITaskSetting {

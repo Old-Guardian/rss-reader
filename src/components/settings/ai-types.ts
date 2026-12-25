@@ -1,6 +1,10 @@
 import type { EffortLevel } from "@/lib/ai/effort";
 
-export type ProviderKind = "openai" | "anthropic" | "openai-compatible";
+export type ProviderKind =
+  | "openai"
+  | "anthropic"
+  | "openai-compatible"
+  | "chatgpt-plan";
 export type ReasoningStyle = "effort" | "budget" | "toggle" | null;
 export type AITask = "chat" | "summary" | "translation" | "briefing" | "suggestions";
 
@@ -16,6 +20,23 @@ export interface ModelDTO {
   supportsTools: boolean;
   capabilitySource: string;
   defaultEffort: string;
+  available: boolean;
+}
+
+export type PlanStatus =
+  | "not_connected"
+  | "awaiting_callback"
+  | "connected"
+  | "needs_reconnect"
+  | "paused";
+
+export interface PlanConnectionDTO {
+  status: PlanStatus;
+  usageUrl: string;
+  pendingExpiresAt: string | null;
+  issuedClientRegistered: boolean;
+  affectedTasks?: AITask[];
+  affectedAgents?: Array<{ id: string; name: string }>;
 }
 
 export interface ProviderDTO {
@@ -28,6 +49,7 @@ export interface ProviderDTO {
   apiKeyMask: string | null;
   serverConfigured: boolean;
   models: ModelDTO[];
+  plan?: PlanConnectionDTO | null;
 }
 
 export interface AgentSettingDTO {
@@ -77,6 +99,12 @@ export const KIND_META: Record<
     defaultUrl: "",
     urlPlaceholder: "https://openrouter.ai/api/v1",
     requiresUrl: true,
+  },
+  "chatgpt-plan": {
+    label: "ChatGPT plan",
+    defaultUrl: "",
+    urlPlaceholder: "",
+    requiresUrl: false,
   },
 };
 

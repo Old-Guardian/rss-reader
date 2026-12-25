@@ -5,6 +5,7 @@ import { prisma } from "@/lib/prisma";
 import { lookupCapabilities, type ProviderKind } from "@/lib/ai/catalog";
 import { resolveServerCredentials } from "@/lib/ai/legacy-migration";
 import { effectiveProviderKind } from "@/lib/ai/provider-kind";
+import { CHATGPT_PLAN_KIND } from "@/lib/ai/chatgpt-plan/config";
 import { effortSchema, reasoningStyleSchema } from "../../providers/helpers";
 
 const updateModelSchema = z.object({
@@ -40,6 +41,37 @@ export async function PATCH(
 
     const body = await req.json();
     const parsed = updateModelSchema.parse(body);
+
+    if (existing.provider.kind === CHATGPT_PLAN_KIND) {
+      if (
+        parsed.resetFromCatalog ||
+        parsed.contextLength !== undefined ||
+        parsed.maxOutput !== undefined ||
+        parsed.reasoningStyle !== undefined ||
+        parsed.effortValues !== undefined ||
+        parsed.supportsTools !== undefined
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "ChatGPT plan model capabilities are set by the plan and catalog.",
+          },
+          { status: 400 }
+        );
+      }
+      const updated = await prisma.aIModel.update({
+        where: { id: existing.id },
+        data: {
+          ...(parsed.displayName !== undefined && {
+            displayName: parsed.displayName || null,
+          }),
+          ...(parsed.defaultEffort !== undefined && {
+            defaultEffort: parsed.defaultEffort,
+          }),
+        },
+      });
+      return NextResponse.json({ data: updated });
+    }
 
     if (parsed.resetFromCatalog) {
       let lookupBaseUrl = existing.provider.baseUrl;

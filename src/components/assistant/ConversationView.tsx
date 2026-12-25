@@ -2264,6 +2264,7 @@ export function ConversationView({
                         {p.models.map((m) => (
                           <option key={m.id} value={m.id}>
                             {m.displayName || m.modelId}
+                            {m.available === false ? " (unavailable)" : ""}
                           </option>
                         ))}
                       </optgroup>

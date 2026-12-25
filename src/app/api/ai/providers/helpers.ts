@@ -1,14 +1,18 @@
 import { z } from "zod";
+import { prisma } from "@/lib/prisma";
 import { decryptSecret, maskSecret } from "@/lib/settings";
 import { validateApiBaseUrl } from "@/lib/utils/url-validator";
 import { resolveServerCredentials } from "@/lib/ai/legacy-migration";
 import type { AIProviderDTO } from "@/lib/ai/registry";
 import type { ProviderKind, ReasoningStyle } from "@/lib/ai/catalog";
+import { CHATGPT_PLAN_KIND } from "@/lib/ai/chatgpt-plan/config";
+import { buildPlanConnectionDTO } from "@/lib/ai/chatgpt-plan/status";
 
 export const providerKindSchema = z.enum([
   "openai",
   "anthropic",
   "openai-compatible",
+  "chatgpt-plan",
 ]);
 
 export const effortSchema = z.enum(["off", "low", "medium", "high"]);
@@ -66,6 +70,7 @@ function safeDecrypt(value: string | null | undefined): string | null {
 
 export async function serializeProvider(provider: {
   id: string;
+  userId: string;
   name: string;
   kind: string;
   source: string;
@@ -85,6 +90,7 @@ export async function serializeProvider(provider: {
     supportsTools: boolean;
     capabilitySource: string;
     defaultEffort: string;
+    available: boolean;
   }>;
 }): Promise<AIProviderDTO> {
   const isServer = provider.source === "server";
@@ -94,6 +100,25 @@ export async function serializeProvider(provider: {
       : false
     : true;
   const decrypted = isServer ? null : safeDecrypt(provider.apiKey);
+
+  let plan: AIProviderDTO["plan"] = undefined;
+  if (provider.kind === CHATGPT_PLAN_KIND) {
+    const [connection, userCount] = await Promise.all([
+      prisma.chatGPTPlanConnection.findUnique({
+        where: { providerId: provider.id },
+        select: {
+          status: true,
+          clientId: true,
+          accessToken: true,
+          refreshToken: true,
+          pendingSignIn: true,
+          pendingExpiresAt: true,
+        },
+      }),
+      prisma.user.count(),
+    ]);
+    plan = buildPlanConnectionDTO(connection, userCount);
+  }
 
   return {
     id: provider.id,
@@ -116,7 +141,9 @@ export async function serializeProvider(provider: {
       supportsTools: m.supportsTools,
       capabilitySource: m.capabilitySource,
       defaultEffort: m.defaultEffort,
+      available: m.available,
     })),
+    ...(plan ? { plan } : {}),
     createdAt: provider.createdAt,
     updatedAt: provider.updatedAt,
   };

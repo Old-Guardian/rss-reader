@@ -19,6 +19,7 @@ import {
 } from "@/lib/ai/conversation/budget";
 import { runCompaction } from "@/lib/ai/conversation/compaction";
 import { recoverConversation } from "@/lib/ai/conversation/recovery";
+import { planErrorResponse } from "@/lib/ai/chatgpt-plan/http";
 
 const compactRequestSchema = z.object({
   modelId: z.string().trim().min(1).max(128).optional(),
@@ -151,6 +152,8 @@ export async function POST(
       if (err instanceof AIModelNotFoundError) {
         return NextResponse.json({ error: "Model not found" }, { status: 404 });
       }
+      const planResponse = planErrorResponse(err);
+      if (planResponse) return planResponse;
       const msg = err instanceof Error ? err.message : "Failed to load AI model";
       return NextResponse.json({ error: msg }, { status: 503 });
     }
@@ -213,6 +216,8 @@ export async function POST(
           { status: 409 }
         );
       }
+      const planResponse = planErrorResponse(err);
+      if (planResponse) return planResponse;
       console.error("[Compact] Manual compaction failed:", err);
       const msg =
         err instanceof Error ? err.message : "Failed to compact conversation";
@@ -278,6 +283,8 @@ export async function POST(
         { status: 409 }
       );
     }
+    const planResponse = planErrorResponse(err);
+    if (planResponse) return planResponse;
     console.error("[Compact] Error compacting conversation:", err);
     const msg =
       err instanceof Error ? err.message : "Failed to compact conversation";

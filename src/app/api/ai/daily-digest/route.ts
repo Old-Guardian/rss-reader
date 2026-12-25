@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { formatStructuredDigest } from "@/lib/telegram/bot";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import { generateAndStoreDigest, userTodayKey } from "@/lib/ai/digest-service";
+import { planErrorResponse } from "@/lib/ai/chatgpt-plan/http";
 
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const session = await auth();
@@ -121,6 +122,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       },
     });
   } catch (error) {
+    const planResponse = planErrorResponse(error);
+    if (planResponse) return planResponse;
     console.error("Daily digest error:", error);
     return NextResponse.json(
       { error: "Failed to generate daily digest" },

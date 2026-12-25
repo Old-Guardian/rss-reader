@@ -3,6 +3,8 @@ import { auth } from "@/lib/auth";
 import { translate } from "@vitalets/google-translate-api";
 import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import { translateHtmlWithAI } from "@/lib/ai/summarizer";
+import { planErrorResponse } from "@/lib/ai/chatgpt-plan/http";
+import { PlanError, unwrapPlanError } from "@/lib/ai/chatgpt-plan/errors";
 
 const MAX_CHUNK_LENGTH = 4500;
 
@@ -124,10 +126,12 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
     // 3) Whatever Google couldn't do goes to the user's AI model, if any.
     const missing = out.flatMap((v, i) => (v === null ? [i] : []));
     let usedAI = false;
+    let planError: PlanError | null = null;
     if (missing.length > 0) {
       const queue = [...missing];
       const worker = async () => {
         for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
+          if (planError) break;
           try {
             const t = await translateHtmlWithAI(chunks[i], targetLang, userId);
             if (t) {
@@ -135,15 +139,22 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
               usedAI = true;
             }
           } catch (err) {
+            const errPlan = err instanceof PlanError ? err : unwrapPlanError(err);
+            if (errPlan) {
+              planError = errPlan;
+              queue.length = 0;
+              break;
+            }
             console.error("[Translate] AI fallback failed:", err instanceof Error ? err.message : err);
           }
         }
       };
       await Promise.all(Array.from({ length: Math.min(3, missing.length) }, worker));
     }
-
     const failed = out.filter((v) => v === null).length;
     if (failed === chunks.length) {
+      const planResponse = planErrorResponse(planError);
+      if (planResponse) return planResponse;
       return NextResponse.json(
         {
           error: googleBlocked
@@ -160,6 +171,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         translatedHtml: out.map((v, i) => v ?? chunks[i]).join(""),
         engine: usedAI ? (out.length - missing.length > 0 ? "mixed" : "ai") : "google",
         partial: failed > 0,
+        ...(planError ? { warning: (planError as PlanError).userMessage } : {}),
       },
     });
   } catch (error) {

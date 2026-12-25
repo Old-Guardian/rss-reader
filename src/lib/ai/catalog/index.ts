@@ -8,7 +8,11 @@ import {
   type ModelCatalog,
 } from "./trim";
 
-export type ProviderKind = "openai" | "anthropic" | "openai-compatible";
+export type ProviderKind =
+  | "openai"
+  | "anthropic"
+  | "openai-compatible"
+  | "chatgpt-plan";
 export type ReasoningStyle = "effort" | "budget" | "toggle" | null;
 
 export interface ModelCapabilities {
@@ -136,7 +140,7 @@ function findEntryInCatalog(
   baseUrl: string | null | undefined,
   modelId: string
 ): CatalogModelEntry | null {
-  if (kind === "openai") {
+  if (kind === "openai" || kind === "chatgpt-plan") {
     return catalog.openai?.models?.[modelId] ?? null;
   }
   if (kind === "anthropic") {

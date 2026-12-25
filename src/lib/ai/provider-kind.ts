@@ -21,6 +21,7 @@ export function effectiveProviderKind(
   source: string,
   baseUrl: string | null | undefined
 ): ProviderKind {
+  if (kind === "chatgpt-plan") return kind;
   if (kind === "openai" && source === "server" && !isOfficialOpenAIBaseUrl(baseUrl)) {
     return "openai-compatible";
   }

@@ -77,11 +77,12 @@ function toToolResultOutput(result: StoredToolResultPart | undefined): ToolResul
  */
 function convertAssistantHistoryMessage(
   parts: unknown,
-  supportsTools: boolean
+  supportsTools: boolean,
+  flattenHistory = false
 ): ModelMessage[] {
   if (!Array.isArray(parts)) return [];
 
-  if (!supportsTools) {
+  if (!supportsTools || flattenHistory) {
     const flattened = extractHistoryTextFromParts(parts, 1200);
     return flattened ? [{ role: "assistant", content: flattened }] : [];
   }
@@ -471,13 +472,18 @@ export function buildConversationMessages(opts: {
         tokens: estimateTokens(text) + MESSAGE_OVERHEAD_TOKENS,
       });
     } else {
+      // ChatGPT plan tool continuations need their encrypted reasoning item;
+      // earlier turns do not carry it, so plan history is flattened rather
+      // than replaying function_call/result items without reasoning.
+      const flattenHistory = opts.providerKind === "chatgpt-plan";
       const modelMessages = convertAssistantHistoryMessage(
         m.parts,
-        supportsTools
+        supportsTools,
+        flattenHistory
       );
       if (modelMessages.length === 0) continue;
       const tokens =
-        (supportsTools
+        (supportsTools && !flattenHistory
           ? estimateMessageTokens(m.parts)
           : estimateTokens(extractHistoryTextFromParts(m.parts, 1200))) +
         MESSAGE_OVERHEAD_TOKENS * modelMessages.length;
