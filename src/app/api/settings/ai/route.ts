@@ -3,7 +3,7 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { z } from "zod";
 import { CUSTOM_INSTRUCTIONS_MAX } from "@/lib/ai/agents-shared";
-import { isTaskUsingPlanModel } from "@/lib/ai/registry";
+import { isScheduledBriefingPlanBlocked } from "@/lib/ai/digest-service";
 
 const aiSettingsSchema = z.object({
   autoSummarize: z.boolean().optional(),
@@ -35,9 +35,7 @@ export async function GET(): Promise<NextResponse> {
     });
     let scheduledBriefingPlanBlocked = false;
     try {
-      scheduledBriefingPlanBlocked =
-        (await isTaskUsingPlanModel(userId, "summary")) ||
-        (await isTaskUsingPlanModel(userId, "briefing"));
+      scheduledBriefingPlanBlocked = await isScheduledBriefingPlanBlocked(userId);
     } catch {
       /* leave false if task settings cannot be read */
     }

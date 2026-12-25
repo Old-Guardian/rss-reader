@@ -22,6 +22,7 @@ const HOUR_OPTIONS = [
 
 export function DigestModal({ open, onClose }: DigestModalProps) {
   const [results, setResults] = useState<StructuredDigestResult[] | null>(null);
+  const [incompleteReason, setIncompleteReason] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [initialLoading, setInitialLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -78,6 +79,7 @@ export function DigestModal({ open, onClose }: DigestModalProps) {
       if (res.ok && data.data?.length > 0) {
         const latest = data.data[0];
         setResults(latest.structured as StructuredDigestResult[]);
+        setIncompleteReason(latest.incompleteReason ?? null);
         setIsCached(true);
         setCachedAt(latest.createdAt);
         setHours(latest.hours || 24);
@@ -97,6 +99,7 @@ export function DigestModal({ open, onClose }: DigestModalProps) {
       setLoading(true);
       setError(null);
       setResults(null);
+      setIncompleteReason(null);
       setIsCached(false);
       setCachedAt(null);
       try {
@@ -111,13 +114,16 @@ export function DigestModal({ open, onClose }: DigestModalProps) {
         });
         const data = await res.json();
         if (!res.ok) {
+          setIncompleteReason(null);
           setError(data.error || "Briefing generation failed");
           return;
         }
         setResults(data.data?.structured || null);
+        setIncompleteReason(data.data?.incompleteReason ?? null);
         setIsCached(data.data?.cached || false);
         setCachedAt(data.data?.createdAt || null);
       } catch {
+        setIncompleteReason(null);
         setError("Connection error");
       } finally {
         setLoading(false);
@@ -253,7 +259,12 @@ export function DigestModal({ open, onClose }: DigestModalProps) {
           {initialLoading ? (
             <DigestView results={null} loading={true} />
           ) : (
-            <DigestView results={results} loading={loading} error={error} />
+            <DigestView
+              results={results}
+              loading={loading}
+              error={error}
+              incompleteReason={incompleteReason}
+            />
           )}
         </div>
       </div>

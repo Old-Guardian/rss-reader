@@ -5,6 +5,7 @@ import { verifyCronAuth } from "@/lib/cron-auth";
 import { latestDueSlot, previousSlotAt, recordFailedAttempt, shouldAttempt } from "@/lib/schedule";
 import { resolveTimezone } from "@/lib/timezone";
 import { unwrapPlanError } from "@/lib/ai/chatgpt-plan/errors";
+import { notifyPlanBriefingFailure } from "@/lib/ai/chatgpt-plan/briefing-notice";
 
 const inProgressUsers = new Set<string>();
 
@@ -98,6 +99,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           console.warn(
             `[Cron] Telegram digest for user ${ts.userId} skipped: ChatGPT plan (${planErr.reason})`
           );
+          await notifyPlanBriefingFailure(ts.userId, planErr.reason);
         } else {
           failed++;
           recordFailedAttempt(attemptKey);

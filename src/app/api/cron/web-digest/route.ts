@@ -3,6 +3,10 @@ import { prisma } from "@/lib/prisma";
 import { verifyCronAuth } from "@/lib/cron-auth";
 import { generateAndStoreDigest } from "@/lib/ai/digest-service";
 import { unwrapPlanError } from "@/lib/ai/chatgpt-plan/errors";
+import {
+  notifyPlanBriefingFailure,
+  recoverMultipleUsersNotice,
+} from "@/lib/ai/chatgpt-plan/briefing-notice";
 import { latestDueSlot, recordFailedAttempt, shouldAttempt } from "@/lib/schedule";
 import { resolveTimezone } from "@/lib/timezone";
 
@@ -16,6 +20,8 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
   if (!verifyCronAuth(req)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+
+  await recoverMultipleUsersNotice();
 
   try {
     const users = await prisma.aISettings.findMany({
@@ -36,6 +42,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       const tz = resolveTimezone(settings.briefingTimezone);
       const due = latestDueSlot(settings.briefingTimes, tz, now);
       if (!due) continue;
+      if (settings.lastPlanFailedSlot === due.key) {
+        skipped++;
+        continue;
+      }
 
       const attemptKey = `${settings.userId}:${due.key}`;
       if (!shouldAttempt(attemptKey)) continue;
@@ -90,6 +100,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           console.warn(
             `[WebDigest] Slot ${due.key} for user ${settings.userId} skipped: ChatGPT plan (${planErr.reason})`
           );
+          try {
+            await prisma.aISettings.updateMany({
+              where: { userId: settings.userId },
+              data: { lastPlanFailedSlot: due.key },
+            });
+          } catch (saveError) {
+            console.error(
+              `[WebDigest] Could not persist failed slot for user ${settings.userId}:`,
+              saveError
+            );
+          }
+          await notifyPlanBriefingFailure(settings.userId, planErr.reason);
           skipped++;
         } else {
           recordFailedAttempt(attemptKey);

@@ -35,6 +35,7 @@ export interface PlanConnectionDTO {
   usageUrl: string;
   pendingExpiresAt: string | null;
   issuedClientRegistered: boolean;
+  scheduledUseAllowed: boolean;
   affectedTasks?: AITask[];
   affectedAgents?: Array<{ id: string; name: string }>;
 }

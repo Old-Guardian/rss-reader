@@ -6,6 +6,7 @@ import {
   userTodayKey,
   type DigestTrigger,
 } from "@/lib/ai/digest-service";
+import { digestIncompleteNotice } from "@/lib/ai/digest-shared";
 
 interface DigestUserContext {
   userId: string;
@@ -104,6 +105,7 @@ export async function buildAndSendDigest(
   });
 
   let results = latestDigest?.structured as unknown as StructuredDigestResult[] | undefined;
+  let incompleteReason: string | null = null;
   if (!Array.isArray(results) || results.length === 0) {
     // Nothing generated today yet — build one now instead of failing.
     const generated = await generateAndStoreDigest({
@@ -118,6 +120,9 @@ export async function buildAndSendDigest(
       return generated.reason;
     }
     results = generated.structured;
+    incompleteReason = generated.incompleteReason;
+  } else {
+    incompleteReason = latestDigest?.incompleteReason ?? null;
   }
 
   const allItems: { item: StructuredDigestResult["items"][number]; categoryName: string }[] = [];
@@ -133,7 +138,14 @@ export async function buildAndSendDigest(
     const dateStr = new Date().toLocaleDateString("en-US", {
       day: "numeric", month: "long", year: "numeric",
     });
-    const headerMsg = `📋 <b>DAILY BRIEFING</b> — ${esc(dateStr)}\n━━━━━━━━━━━━━━━━━━━━━━\n\n📨 Sending <b>${allItems.length}</b> briefing items...`;
+    const incompleteNotice = digestIncompleteNotice(incompleteReason);
+    const headerMsg = [
+      `📋 <b>DAILY BRIEFING</b> — ${esc(dateStr)}`,
+      "━━━━━━━━━━━━━━━━━━━━━━",
+      "",
+      ...(incompleteNotice ? [`⚠️ <i>${esc(incompleteNotice)}</i>`, ""] : []),
+      `📨 Sending <b>${allItems.length}</b> briefing items...`,
+    ].join("\n");
     await sendMessage(chatId, headerMsg, "HTML", userId);
 
     let sent = 0;

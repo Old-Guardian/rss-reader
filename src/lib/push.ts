@@ -52,14 +52,15 @@ export type PushPayload = {
  * Send a push notification to every subscription a user has. Expired/gone
  * subscriptions (404/410) are pruned automatically.
  */
-export async function sendPushToUser(userId: string, payload: PushPayload): Promise<void> {
+export async function sendPushToUser(userId: string, payload: PushPayload): Promise<number> {
   const subs = await prisma.pushSubscription.findMany({ where: { userId } });
-  if (subs.length === 0) return;
+  if (subs.length === 0) return 0;
 
   const keys = await getVapidKeys();
   webpush.setVapidDetails(vapidSubject(), keys.publicKey, keys.privateKey);
 
   const body = JSON.stringify(payload);
+  let delivered = 0;
   await Promise.all(
     subs.map(async (s: (typeof subs)[number]) => {
       try {
@@ -67,6 +68,7 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
           { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
           body
         );
+        delivered += 1;
       } catch (err: unknown) {
         const code = (err as { statusCode?: number })?.statusCode;
         if (code === 404 || code === 410) {
@@ -77,4 +79,5 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
       }
     })
   );
+  return delivered;
 }

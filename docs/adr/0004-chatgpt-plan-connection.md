@@ -8,6 +8,8 @@ Plan connections work only while the instance has exactly one user. OpenAI's ter
 
 When the plan's limit is reached we stop and say so. We do not switch to an API-key provider, because that would spend the user's money without asking.
 
+Background use of a plan connection — scheduled briefings on the web and Telegram — needs the user's explicit consent, as OpenAI's terms require. It is off by default, turned on per connection with a switch, and lost on disconnect or when a different account is connected.
+
 The sign-in and a thin fetch adapter are our own code around the `@ai-sdk/openai` provider, so conversations and tasks keep using the Vercel AI SDK (see ADR 0001).
 
 ## Considered Options

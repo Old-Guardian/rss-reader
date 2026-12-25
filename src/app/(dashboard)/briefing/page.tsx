@@ -35,6 +35,7 @@ type DigestHistoryItem = {
   source: string;
   createdAt: string;
   itemCount: number;
+  incompleteReason: string | null;
 };
 
 type DateGroup = {
@@ -93,6 +94,7 @@ function groupByDate(items: DigestHistoryItem[]): DateGroup[] {
 
 export default function BriefingPage() {
   const [results, setResults] = useState<StructuredDigestResult[] | null>(null);
+  const [incompleteReason, setIncompleteReason] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -163,6 +165,7 @@ export default function BriefingPage() {
       if (res.ok && data.data?.length > 0) {
         const latest = data.data[0];
         setResults(latest.structured as StructuredDigestResult[]);
+        setIncompleteReason(latest.incompleteReason ?? null);
         setIsCached(true);
         setCachedAt(latest.createdAt);
         setHours(latest.hours || 24);
@@ -178,12 +181,14 @@ export default function BriefingPage() {
   async function loadDigestById(id: string) {
     setLoading(true);
     setError(null);
+    setIncompleteReason(null);
     setActiveDigestId(id);
     try {
       const res = await fetch(`/api/ai/daily-digest/${id}`);
       const data = await res.json();
       if (res.ok && data.data) {
         setResults(data.data.structured as StructuredDigestResult[]);
+        setIncompleteReason(data.data.incompleteReason ?? null);
         setIsCached(true);
         setCachedAt(data.data.createdAt);
         setHours(data.data.hours || 24);
@@ -205,6 +210,7 @@ export default function BriefingPage() {
         setHistory((prev) => prev.filter((d) => d.id !== id));
         if (activeDigestId === id) {
           setResults(null);
+          setIncompleteReason(null);
           setActiveDigestId(null);
         }
       }
@@ -219,6 +225,7 @@ export default function BriefingPage() {
     setLoading(true);
     setError(null);
     setResults(null);
+    setIncompleteReason(null);
     setIsCached(false);
     setCachedAt(null);
     setActiveDigestId(generatingPlaceholderId);
@@ -230,6 +237,7 @@ export default function BriefingPage() {
       source: "web",
       createdAt: new Date().toISOString(),
       itemCount: -1,
+      incompleteReason: null,
     };
     setHistory((prev) => [placeholder, ...prev.filter((h) => h.id !== generatingPlaceholderId)]);
 
@@ -245,16 +253,19 @@ export default function BriefingPage() {
       });
       const data = await res.json();
       if (!res.ok) {
+        setIncompleteReason(null);
         setError(data.error || "Briefing generation failed");
         setHistory((prev) => prev.filter((h) => h.id !== generatingPlaceholderId));
         return;
       }
       setResults(data.data?.structured || null);
+      setIncompleteReason(data.data?.incompleteReason ?? null);
       setIsCached(data.data?.cached || false);
       setCachedAt(data.data?.createdAt || null);
       setActiveDigestId(data.data?.id || null);
       loadHistory();
     } catch {
+      setIncompleteReason(null);
       setError("Connection error");
       setHistory((prev) => prev.filter((h) => h.id !== generatingPlaceholderId));
     } finally {
@@ -349,6 +360,14 @@ export default function BriefingPage() {
                                 >
                                   {SOURCE_LABELS[item.source] || item.source}
                                 </Badge>
+                                {item.incompleteReason && (
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[10px] px-1.5 py-0 h-4 font-normal border-amber-500/40 text-amber-600 dark:text-amber-400"
+                                  >
+                                    Incomplete
+                                  </Badge>
+                                )}
                               </>
                             )}
                           </div>
@@ -532,7 +551,12 @@ export default function BriefingPage() {
             {initialLoading ? (
               <DigestView results={null} loading={true} />
             ) : (
-              <DigestView results={results} loading={loading} error={error} />
+              <DigestView
+                results={results}
+                loading={loading}
+                error={error}
+                incompleteReason={incompleteReason}
+              />
             )}
           </div>
         </div>

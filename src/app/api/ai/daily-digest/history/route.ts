@@ -22,6 +22,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       source: true,
       createdAt: true,
       structured: true,
+      incompleteReason: true,
     },
   });
 
@@ -43,6 +44,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
       source: d.source,
       createdAt: d.createdAt,
       itemCount,
+      incompleteReason: d.incompleteReason,
     };
   });
 
