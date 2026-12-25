@@ -573,6 +573,7 @@ async function handleChatRequest(
     let resolved: ResolvedTaskModel | null;
     try {
       resolved = await resolveChatModelWithPrecedence(userId, {
+        conversationId: body.conversationId,
         manualModelId: body.modelId,
         manualEffort: body.effort,
         lastReply: lastReplyMessage
@@ -844,6 +845,7 @@ async function handleChatRequest(
       try {
         const result = await runCompaction({
           userId,
+          conversationId: body.conversationId,
           selectedModelId: resolved.record.id,
           selectedContextLength: resolved.record.contextLength,
           lastReplyModelId: lastEligibleAssistant?.modelId ?? null,
@@ -1425,6 +1427,7 @@ async function handleAnswer(
       }
       try {
         resolved = await resolveChatModel(userId, {
+          conversationId: conv.id,
           modelId: message.modelId,
           effort: (message.effort as "off" | "low" | "medium" | "high" | null) ?? undefined,
         });
@@ -1615,6 +1618,7 @@ async function handleAnswer(
         resolved ??
         (message.modelId
           ? await resolveChatModel(userId, {
+              conversationId: conv.id,
               modelId: message.modelId,
               effort: (message.effort as EffortLevel | null) ?? undefined,
             }).catch(() => null)

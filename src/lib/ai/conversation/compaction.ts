@@ -259,6 +259,7 @@ async function compactWithModel(opts: {
  */
 export async function runCompaction(opts: {
   userId: string;
+  conversationId: string;
   selectedModelId: string;
   selectedContextLength: number | null;
   lastReplyModelId: string | null;
@@ -273,6 +274,7 @@ export async function runCompaction(opts: {
   const selectedCompactor = await resolveChatModel(opts.userId, {
     modelId: opts.selectedModelId,
     effort: "low",
+    conversationId: opts.conversationId,
   });
   if (!selectedCompactor) {
     throw new Error("No AI model available for compaction");
@@ -288,6 +290,7 @@ export async function runCompaction(opts: {
       prevCompactor = await resolveChatModel(opts.userId, {
         modelId: opts.lastReplyModelId,
         effort: "low",
+        conversationId: opts.conversationId,
       });
     } catch (err) {
       // Not a silent switch: the user has already moved this conversation to
