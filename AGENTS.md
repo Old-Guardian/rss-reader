@@ -25,6 +25,22 @@ There is no test suite. Verify changes with lint, `tsc --noEmit` and by running 
 
 For local development without Docker, use Node.js 26 and run Postgres and Redis yourself. A local `docker-compose.override.yml` (gitignored) exposes them on 127.0.0.1:5432/6379. `.env` needs `DATABASE_URL`, `REDIS_URL`, `NEXTAUTH_SECRET` and `CRON_SECRET` (≥16 chars, not a known weak value, or cron auth refuses it).
 
+### Slow downloads
+
+When a download (packages, browsers, Docker images, release files) is too slow, you may use the host's fast proxy. Set it in a subshell so that it applies only to that download:
+
+```bash
+(
+  export http_proxy=http://192.168.3.36:7897
+  export https_proxy=http://192.168.3.36:7897
+  <download command>
+)
+```
+
+`docker compose build` does not pick these up for its build steps; pass them with `--build-arg http_proxy=... --build-arg https_proxy=...`.
+
+Check the speed early instead of waiting for a long timeout. If a download is still clearly too slow, or the proxy does not work, stop it and report to the user.
+
 ## Architecture
 
 ### Processes
