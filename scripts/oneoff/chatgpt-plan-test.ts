@@ -704,6 +704,7 @@ async function runMain(): Promise<boolean> {
         nonceOverride: "wrong-nonce-value",
       });
       const exchangesBeforeNonce = mock.state.codeExchanges;
+      const revokesBeforeNonce = mock.state.revokeRequests;
       const nonceErr = await expectFailure(() =>
         completePlanSignIn(
           userId,
@@ -721,6 +722,10 @@ async function runMain(): Promise<boolean> {
           !afterNonce.accessToken &&
           afterNonce.status !== "connected",
         "sign-in: wrong nonce fails ID token check, keeps registration, saves no tokens"
+      );
+      checks.check(
+        mock.state.revokeRequests === revokesBeforeNonce + 1,
+        "sign-in: tokens of a failed sign-in are revoked"
       );
       await connectPlan(userId, freshProvider);
       checks.check(
@@ -764,6 +769,27 @@ async function runMain(): Promise<boolean> {
         "refresh: terminal refresh error clears tokens, keeps registration, sets needs_reconnect"
       );
       mock.state.refreshOverride = null;
+      await startPlanSignIn(userId, mainProvider);
+      const reconnecting = await getPlanConnectionStatus(userId, mainProvider);
+      checks.check(
+        reconnecting.status === "needs_reconnect" &&
+          reconnecting.pendingExpiresAt !== null,
+        "reconnect: a started sign-in exposes its expiry so the URL can be pasted"
+      );
+      await connectPlan(userId, mainProvider);
+
+      // Access revoked at OpenAI while the stored token still looks valid.
+      const revokedRow = await readPlanRow(mainProvider);
+      mock.state.accessTokens.clear();
+      mock.revokeRefreshToken((await decryptMaybe(revokedRow.refreshToken))!);
+      const refusedErr = await expectFailure(() => listPlanModels(userId, mainProvider));
+      const refreshErr = await expectFailure(() => listPlanModels(userId, mainProvider));
+      checks.check(
+        planReason(refusedErr) === "reauthorization_required" &&
+          planReason(refreshErr) === "reauthorization_required" &&
+          (await readPlanRow(mainProvider)).status === "needs_reconnect",
+        "refresh: access revoked at OpenAI ends in needs_reconnect"
+      );
       await connectPlan(userId, mainProvider);
 
       await expireAccessToken(mainProvider);
@@ -1329,8 +1355,9 @@ async function runMain(): Promise<boolean> {
           })
         );
         checks.check(
-          planReason(compactionErr) === "model_unavailable",
-          "fallback: compaction previous-plan-compactor failure is not swallowed"
+          compactionErr !== null &&
+            planReason(compactionErr) !== "model_unavailable",
+          "compaction: an unusable previous plan model does not block the model the user selected"
         );
 
         // Explicitly deleted model keeps existing fallback behaviour.

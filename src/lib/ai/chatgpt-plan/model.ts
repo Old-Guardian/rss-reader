@@ -12,7 +12,7 @@ import {
 } from "./config";
 import { PlanError, planErrorFromApi, toPlanError, unwrapPlanError } from "./errors";
 import { assertPlanApiUrl } from "./service";
-import { ensurePlanAccessToken } from "./store";
+import { ensurePlanAccessToken, expirePlanAccessToken } from "./store";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -529,7 +529,14 @@ function createPlanFetch(opts: {
 
     if (!response.ok) {
       const text = await response.text().catch(() => "");
-      throw planErrorFromApi(response.status, parseJsonText(text));
+      const planErr = planErrorFromApi(response.status, parseJsonText(text));
+      console.warn(
+        `[ChatGPTPlan] Request refused: status=${response.status} code=${planErr.code ?? "none"} param=${planErr.param ?? "none"}`
+      );
+      if (response.status === 401) {
+        await expirePlanAccessToken(opts.providerId, token).catch(() => {});
+      }
+      throw planErr;
     }
 
     const contentType = (response.headers.get("content-type") ?? "").toLowerCase();

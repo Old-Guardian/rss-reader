@@ -131,9 +131,12 @@ export async function fetchDiscovery(
   return validated;
 }
 
-async function fetchJwks(jwksUri: string): Promise<JsonWebKeyLike[]> {
+async function fetchJwks(
+  jwksUri: string,
+  forceRefresh = false
+): Promise<JsonWebKeyLike[]> {
   const cached = jwksCache.get(jwksUri);
-  if (cached && Date.now() - cached.fetchedAt < 5 * 60 * 1000) {
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < 5 * 60 * 1000) {
     return cached.keys;
   }
   let res: Awaited<ReturnType<typeof fetchJsonWithTimeout>>;
@@ -245,14 +248,18 @@ export async function validateIdToken(opts: {
       "The sign-in response used an unsupported signature."
     );
   }
-  const keys = await fetchJwks(opts.discovery.jwks_uri);
-  const candidates = keys.filter((key) => {
+  const matchesHeader = (key: JsonWebKeyLike): boolean => {
     if (kid && key.kid !== kid) return false;
     if (key.use && key.use !== "sig") return false;
     if (alg.startsWith("RS")) return key.kty === "RSA";
     if (alg.startsWith("ES")) return key.kty === "EC";
     return false;
-  });
+  };
+  let candidates = (await fetchJwks(opts.discovery.jwks_uri)).filter(matchesHeader);
+  if (candidates.length === 0) {
+    // The signing keys may have rotated since they were cached.
+    candidates = (await fetchJwks(opts.discovery.jwks_uri, true)).filter(matchesHeader);
+  }
   if (candidates.length === 0) {
     throw new LoginError(
       "id_token",

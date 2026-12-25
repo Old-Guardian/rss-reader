@@ -151,13 +151,10 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
       };
       await Promise.all(Array.from({ length: Math.min(3, missing.length) }, worker));
     }
-    if (planError) {
-      const res = planErrorResponse(planError);
-      if (res) return res as NextResponse;
-    }
-
     const failed = out.filter((v) => v === null).length;
     if (failed === chunks.length) {
+      const planResponse = planErrorResponse(planError);
+      if (planResponse) return planResponse;
       return NextResponse.json(
         {
           error: googleBlocked
@@ -174,6 +171,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         translatedHtml: out.map((v, i) => v ?? chunks[i]).join(""),
         engine: usedAI ? (out.length - missing.length > 0 ? "mixed" : "ai") : "google",
         partial: failed > 0,
+        ...(planError ? { warning: (planError as PlanError).userMessage } : {}),
       },
     });
   } catch (error) {

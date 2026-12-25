@@ -6,7 +6,7 @@ import { checkRateLimit, rateLimitHeaders } from "@/lib/rate-limit";
 import { resolveServerCredentials } from "@/lib/ai/legacy-migration";
 import { CHATGPT_PLAN_KIND } from "@/lib/ai/chatgpt-plan/config";
 import { planErrorResponse } from "@/lib/ai/chatgpt-plan/http";
-import { listPlanModels } from "@/lib/ai/chatgpt-plan/service";
+import { listPlanModels, syncPlanModels } from "@/lib/ai/chatgpt-plan/service";
 import { extractModelIds, validateBaseUrlOrError } from "../../helpers";
 
 const DEFAULT_OPENAI_URL = "https://api.openai.com/v1";
@@ -42,6 +42,8 @@ export async function GET(
     if (provider.kind === CHATGPT_PLAN_KIND) {
       try {
         const details = await listPlanModels(session.user.id, provider.id);
+        // Marks enabled models the plan no longer offers as unavailable.
+        await syncPlanModels(provider.id, details);
         return NextResponse.json({
           data: {
             models: details.map((m) => m.slug),

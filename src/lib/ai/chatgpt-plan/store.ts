@@ -326,6 +326,32 @@ export async function exchangeAndSaveSignIn(opts: {
     redirectUri: opts.pending.redirectUri,
     callbackScope: opts.callback.scope ?? undefined,
   });
+  try {
+    return await saveSignInTokens({ ...opts, endpoints, discovery, tokens });
+  } catch (err) {
+    // These tokens will never be stored, so do not leave them valid at OpenAI.
+    const revocation = await revokeRefreshToken({
+      endpoints,
+      clientId: opts.issuedClientId,
+      refreshToken: tokens.refresh_token,
+    });
+    if (!revocation.confirmed) {
+      console.warn("[ChatGPTPlan] Could not revoke tokens of a failed sign-in");
+    }
+    throw err;
+  }
+}
+
+async function saveSignInTokens(opts: {
+  userId: string;
+  providerId: string;
+  pending: PendingSignInData;
+  issuedClientId: string;
+  endpoints: PlanEndpoints;
+  discovery: Awaited<ReturnType<typeof fetchDiscovery>>;
+  tokens: Awaited<ReturnType<typeof exchangeAuthorizationCode>>;
+}): Promise<{ accountChanged: boolean; connectedAt: Date }> {
+  const { endpoints, discovery, tokens } = opts;
   const claims = await validateIdToken({
     idToken: tokens.id_token,
     discovery,
@@ -340,7 +366,7 @@ export async function exchangeAndSaveSignIn(opts: {
   }
 
   const connectedAt = new Date();
-  const accountChanged = await prisma.$transaction(async (tx) => {
+  const { accountChanged, replaced } = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT "id" FROM "ChatGPTPlanConnection" WHERE "providerId" = ${opts.providerId} FOR UPDATE`;
     const provider = await tx.aIProvider.findFirst({
       where: { id: opts.providerId, userId: opts.userId, kind: CHATGPT_PLAN_KIND },
@@ -377,10 +403,50 @@ export async function exchangeAndSaveSignIn(opts: {
         pendingExpiresAt: null,
       },
     });
-    return changed;
+    const previousRefresh = decryptOptional(conn.refreshToken);
+    const previousClientId = decryptOptional(conn.clientId);
+    return {
+      accountChanged: changed,
+      // Only another account's token: revoking the same account's old token
+      // could end the grant that was just renewed.
+      replaced:
+        changed && previousRefresh && previousClientId
+          ? { refreshToken: previousRefresh, clientId: previousClientId }
+          : null,
+    };
   }, TX_OPTIONS);
 
+  if (replaced) {
+    const revocation = await revokeRefreshToken({ endpoints, ...replaced });
+    if (!revocation.confirmed) {
+      console.warn("[ChatGPTPlan] Could not revoke the previous account's tokens");
+    }
+  }
+
   return { accountChanged, connectedAt };
+}
+
+/**
+ * Mark a token the API refused as expired, so the next use refreshes it. If the
+ * user revoked access at OpenAI, that refresh moves the connection to
+ * "needs_reconnect". Ignored when the stored token has already been replaced.
+ */
+export async function expirePlanAccessToken(
+  providerId: string,
+  refusedToken: string
+): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "ChatGPTPlanConnection" WHERE "providerId" = ${providerId} FOR UPDATE`;
+    const conn = await tx.chatGPTPlanConnection.findUnique({
+      where: { providerId },
+      select: { accessToken: true },
+    });
+    if (decryptOptional(conn?.accessToken) !== refusedToken) return;
+    await tx.chatGPTPlanConnection.update({
+      where: { providerId },
+      data: { accessTokenExpiresAt: new Date(0) },
+    });
+  }, TX_OPTIONS);
 }
 
 export async function ensurePlanAccessToken(opts: {
@@ -563,7 +629,8 @@ export async function disconnectPlanConnection(opts: {
 
   const initialRefresh = decryptOptional(conn?.refreshToken);
   const initialClientId = decryptOptional(conn?.clientId);
-  let confirmed = true;
+  // A stored token that cannot be decrypted cannot be revoked either.
+  let confirmed = Boolean(initialRefresh) || !conn?.refreshToken;
   if (initialRefresh) {
     if (initialClientId) {
       const revocation = await revokeRefreshToken({
@@ -632,7 +699,7 @@ export async function disconnectPlanConnection(opts: {
     confirmed,
     message: confirmed
       ? "Disconnected from ChatGPT. Your registration and models were kept."
-      : "Local ChatGPT plan tokens were removed, but the authorization could not be revoked. Remove Feed2040 in ChatGPT settings (https://chatgpt.com/settings/usage) if it still has access.",
+      : "Local ChatGPT plan tokens were removed, but the authorization could not be revoked. Disconnect Feed2040 in your ChatGPT settings if it still has access.",
   };
 }
 

@@ -85,6 +85,12 @@ function ChatGPTPlanCard({
 
   const status: PlanStatus = provider?.plan?.status ?? "not_connected";
   const statusMeta = PLAN_STATUS_META[status];
+  // A reconnect also waits for the pasted URL, while the status stays
+  // "needs_reconnect".
+  const awaitingUrl =
+    Boolean(provider?.plan?.pendingExpiresAt) &&
+    status !== "paused" &&
+    status !== "connected";
   const usageUrl = provider?.plan?.usageUrl ?? "https://chatgpt.com/settings/usage";
 
   async function beginSignIn() {
@@ -227,7 +233,7 @@ function ChatGPTPlanCard({
             </Note>
           )}
 
-          {status === "awaiting_callback" && (
+          {awaitingUrl && (
             <div className="space-y-2.5">
               <Note tone="info">
                 The ChatGPT sign-in page was opened in another tab. After you approve,
@@ -304,14 +310,6 @@ function ChatGPTPlanCard({
 
           {status === "connected" && provider && (
             <div className="flex flex-wrap items-center gap-2">
-              <Button variant="outline" onClick={beginSignIn} disabled={busy !== null}>
-                {busy === "authorize" ? (
-                  <Loader2 className="animate-spin" aria-hidden />
-                ) : (
-                  <LogIn aria-hidden />
-                )}
-                Continue with ChatGPT
-              </Button>
               <Button
                 variant="outline"
                 onClick={() => onManage(provider)}
@@ -352,7 +350,7 @@ function ChatGPTPlanCard({
             </div>
           )}
 
-          {status === "needs_reconnect" && (
+          {status === "needs_reconnect" && !awaitingUrl && (
             <div className="flex flex-wrap items-center gap-2">
               <Button onClick={beginSignIn} disabled={busy !== null}>
                 {busy === "authorize" ? (
@@ -362,17 +360,6 @@ function ChatGPTPlanCard({
                 )}
                 Continue with ChatGPT
               </Button>
-              {provider && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => onDelete(provider)}
-                  disabled={busy !== null}
-                >
-                  <Trash2 aria-hidden />
-                  Remove
-                </Button>
-              )}
             </div>
           )}
 
@@ -396,6 +383,18 @@ function ChatGPTPlanCard({
                 Remove
               </Button>
             </div>
+          )}
+
+          {provider && status !== "connected" && status !== "paused" && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => onDelete(provider)}
+              disabled={busy !== null}
+            >
+              <Trash2 aria-hidden />
+              Remove
+            </Button>
           )}
 
           {provider && provider.models.length > 0 && (

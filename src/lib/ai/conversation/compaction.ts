@@ -4,7 +4,7 @@ import {
   resolveChatModel,
   type ResolvedTaskModel,
 } from "@/lib/ai/registry";
-import { PlanError, unwrapPlanError } from "@/lib/ai/chatgpt-plan/errors";
+import { unwrapPlanError } from "@/lib/ai/chatgpt-plan/errors";
 import {
   COMPACTION_THRESHOLD_RATIO,
   compactionMaxOutputTokens,
@@ -290,8 +290,8 @@ export async function runCompaction(opts: {
         effort: "low",
       });
     } catch (err) {
-      const planErr = err instanceof PlanError ? err : unwrapPlanError(err);
-      if (planErr) throw planErr;
+      // Not a silent switch: the user has already moved this conversation to
+      // the selected model, so an unusable previous model must not block it.
       if (!(err instanceof AIModelNotFoundError)) {
         console.warn(
           "[Compaction] Failed to load previous reply model, falling back to selected model:",
@@ -314,8 +314,6 @@ export async function runCompaction(opts: {
         });
       } catch (err) {
         if (opts.signal.aborted) throw err;
-        const planErr = err instanceof PlanError ? err : unwrapPlanError(err);
-        if (planErr) throw planErr;
         console.warn(
           "[Compaction] Previous reply model failed, falling back to selected model in segments:",
           err

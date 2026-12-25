@@ -25,6 +25,7 @@ import {
   consumePendingSignIn,
   disconnectPlanConnection,
   ensurePlanAccessToken,
+  expirePlanAccessToken,
   exchangeAndSaveSignIn,
   ensurePlanConnectionRow,
   getPlanProviderForUser,
@@ -163,6 +164,9 @@ export async function listPlanModels(
     }
   }
   if (!response.ok) {
+    if (response.status === 401) {
+      await expirePlanAccessToken(providerId, token).catch(() => {});
+    }
     throw planErrorFromApi(response.status, body);
   }
   return parsePlanModelsBody(body);
