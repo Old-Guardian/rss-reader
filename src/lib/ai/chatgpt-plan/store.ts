@@ -100,6 +100,7 @@ export async function getPlanProviderForUser(
     refreshToken: string | null;
     pendingSignIn: string | null;
     pendingExpiresAt: Date | null;
+    scheduledUseAllowedAt: Date | null;
   } | null;
 } | null> {
   return prisma.aIProvider.findFirst({
@@ -114,10 +115,53 @@ export async function getPlanProviderForUser(
           refreshToken: true,
           pendingSignIn: true,
           pendingExpiresAt: true,
+          scheduledUseAllowedAt: true,
         },
       },
     },
   });
+}
+
+export async function setScheduledUseAllowed(opts: {
+  userId: string;
+  providerId: string;
+  allowed: boolean;
+}): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "ChatGPTPlanConnection" WHERE "providerId" = ${opts.providerId} FOR UPDATE`;
+    const provider = await tx.aIProvider.findFirst({
+      where: {
+        id: opts.providerId,
+        userId: opts.userId,
+        kind: CHATGPT_PLAN_KIND,
+      },
+      select: { id: true },
+    });
+    if (!provider) throw new Error("Provider not found");
+    const conn = await tx.chatGPTPlanConnection.findUnique({
+      where: { providerId: opts.providerId },
+      select: { status: true, scheduledUseAllowedAt: true },
+    });
+    if (!opts.allowed) {
+      if (conn?.scheduledUseAllowedAt) {
+        await tx.chatGPTPlanConnection.update({
+          where: { providerId: opts.providerId },
+          data: { scheduledUseAllowedAt: null },
+        });
+      }
+      return false;
+    }
+    if (!conn || conn.status !== "connected") {
+      throw new PlanError("reauthorization_required");
+    }
+    if (!conn.scheduledUseAllowedAt) {
+      await tx.chatGPTPlanConnection.update({
+        where: { providerId: opts.providerId },
+        data: { scheduledUseAllowedAt: new Date() },
+      });
+    }
+    return true;
+  }, TX_OPTIONS);
 }
 
 export async function startPendingSignIn(opts: {
@@ -387,6 +431,14 @@ async function saveSignInTokens(opts: {
     }
     const previousSubject = decryptOptional(conn.subject);
     const changed = Boolean(previousSubject && previousSubject !== claims.subject);
+    const sameAccount = Boolean(
+      previousSubject && previousSubject === claims.subject
+    );
+    const keptNotices = sameAccount
+      ? conn.briefingNoticeReasons.filter(
+          (r) => r !== "multiple_users" && r !== "reauthorization_required"
+        )
+      : [];
     await tx.chatGPTPlanConnection.update({
       where: { providerId: opts.providerId },
       data: {
@@ -401,6 +453,9 @@ async function saveSignInTokens(opts: {
         connectedAt,
         pendingSignIn: null,
         pendingExpiresAt: null,
+        ...(sameAccount
+          ? { briefingNoticeReasons: keptNotices }
+          : { scheduledUseAllowedAt: null, briefingNoticeReasons: [] }),
       },
     });
     const previousRefresh = decryptOptional(conn.refreshToken);
@@ -680,6 +735,8 @@ export async function disconnectPlanConnection(opts: {
         scopes: [],
         pendingSignIn: null,
         pendingExpiresAt: null,
+        scheduledUseAllowedAt: null,
+        briefingNoticeReasons: [],
         revision: { increment: 1 },
       },
     });

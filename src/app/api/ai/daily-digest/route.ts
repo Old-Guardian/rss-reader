@@ -21,12 +21,13 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   });
 
   return NextResponse.json({
-    data: digests.map((d: { id: string; date: string; hours: number; source: string; structured: unknown; createdAt: Date }) => ({
+    data: digests.map((d: { id: string; date: string; hours: number; source: string; structured: unknown; incompleteReason: string | null; createdAt: Date }) => ({
       id: d.id,
       date: d.date,
       hours: d.hours,
       source: d.source,
       structured: d.structured,
+      incompleteReason: d.incompleteReason,
       createdAt: d.createdAt,
     })),
   });
@@ -72,6 +73,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
           date: await userTodayKey(userId),
           hours: safeHours,
           source: "web",
+          incompleteReason: null,
           createdAt: { gte: oneHourAgo },
         },
         orderBy: { createdAt: "desc" },
@@ -85,10 +87,18 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         const language = aiSettings?.language || "en";
         const digest = formatStructuredDigest(
           structured as Parameters<typeof formatStructuredDigest>[0],
-          language
+          language,
+          cached.incompleteReason
         );
         return NextResponse.json({
-          data: { digest, structured, cached: true, createdAt: cached.createdAt, id: cached.id },
+          data: {
+            digest,
+            structured,
+            cached: true,
+            createdAt: cached.createdAt,
+            id: cached.id,
+            incompleteReason: cached.incompleteReason,
+          },
         });
       }
     }
@@ -119,6 +129,7 @@ export async function POST(req: NextRequest): Promise<NextResponse> {
         cached: false,
         createdAt: result.createdAt,
         id: result.id,
+        incompleteReason: result.incompleteReason,
       },
     });
   } catch (error) {

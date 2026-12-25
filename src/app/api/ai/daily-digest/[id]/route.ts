@@ -28,6 +28,7 @@ export async function GET(
       hours: digest.hours,
       source: digest.source,
       structured: digest.structured,
+      incompleteReason: digest.incompleteReason,
       createdAt: digest.createdAt,
     },
   });

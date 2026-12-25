@@ -4,6 +4,7 @@ import { outputTokenLimit } from "./effort";
 import { resolveTaskModel, type AITask } from "./registry";
 import { withAdditionalInstructions } from "./task-instructions-shared";
 import { PlanError, unwrapPlanError } from "./chatgpt-plan/errors";
+import type { DigestIncompleteReason } from "./digest-shared";
 
 const LANGUAGE_NAMES: Record<string, string> = {
   tr: "Türkçe",
@@ -177,6 +178,11 @@ export interface StructuredDigestResult {
   items: DigestItem[];
   totalArticles: number;
   filteredArticles?: number;
+}
+
+export interface GeneratedDigest {
+  sections: StructuredDigestResult[];
+  incompleteReason: DigestIncompleteReason | null;
 }
 
 // ── Robust JSON Extraction ──────────────────────────────────────────
@@ -461,7 +467,7 @@ async function generateDigestFromArticles(
   articles: ScoredArticle[],
   lang: string,
   briefingInstructions: string
-): Promise<DigestItem[]> {
+): Promise<{ items: DigestItem[]; incompleteReason: DigestIncompleteReason | null }> {
   const BATCH = 40;
   const allItems: DigestItem[] = [];
 
@@ -492,12 +498,17 @@ async function generateDigestFromArticles(
       allItems.push(...parsed);
     } catch (err) {
       const planErr = err instanceof PlanError ? err : unwrapPlanError(err);
-      if (planErr) throw planErr;
+      if (planErr) {
+        if (planErr.reason === "usage_limit" && allItems.length > 0) {
+          return { items: allItems, incompleteReason: "usage_limit" };
+        }
+        throw planErr;
+      }
       console.warn(`[Digest] Batch ${batchNum} failed, skipping:`, err instanceof Error ? err.message : err);
     }
   }
 
-  return allItems;
+  return { items: allItems, incompleteReason: null };
 }
 
 function buildDigestPrompt(lang: string, briefingInstructions: string): string {
@@ -542,7 +553,7 @@ export async function generateDailyDigest(
   articles: DigestArticle[],
   language?: string,
   userId?: string
-): Promise<StructuredDigestResult[] | null> {
+): Promise<GeneratedDigest | null> {
   if (!userId) return null;
   const briefingModel = await resolveTaskModel(userId, "briefing");
   if (!briefingModel) {
@@ -592,7 +603,7 @@ export async function generateDailyDigest(
 
   // ── Stage 4: Generate digest ──────────────────────────────────────
   console.log(`[Pipeline] Stage 4: Digest generation`);
-  const items = await generateDigestFromArticles(
+  const { items, incompleteReason } = await generateDigestFromArticles(
     userId,
     filtered,
     lang,
@@ -607,19 +618,22 @@ export async function generateDailyDigest(
   items.sort((a, b) => (IMPACT_ORDER[a.impact] ?? 4) - (IMPACT_ORDER[b.impact] ?? 4));
   console.log(`[Pipeline] Complete: ${items.length} items generated`);
 
-  return [{
-    categoryName: "Daily Briefing",
-    items,
-    totalArticles: articles.length,
-    filteredArticles: filtered.length,
-  }];
+  return {
+    sections: [{
+      categoryName: "Daily Briefing",
+      items,
+      totalArticles: articles.length,
+      filteredArticles: filtered.length,
+    }],
+    incompleteReason,
+  };
 }
 
 export async function generateCategorizedDigest(
   categorizedArticles: CategoryDigestInput[],
   language?: string,
   userId?: string
-): Promise<StructuredDigestResult[] | null> {
+): Promise<GeneratedDigest | null> {
   if (!userId) return null;
   const briefingModel = await resolveTaskModel(userId, "briefing");
   if (!briefingModel) return null;
@@ -630,6 +644,7 @@ export async function generateCategorizedDigest(
 
   const briefingInstructions = await getTaskInstructions(userId, "briefing");
   const results: StructuredDigestResult[] = [];
+  let incompleteReason: DigestIncompleteReason | null = null;
 
   for (const cat of nonEmpty) {
     const catArticles = cat.articles;
@@ -637,30 +652,43 @@ export async function generateCategorizedDigest(
 
     console.log(`[CatDigest] Processing "${cat.categoryName}": ${catArticles.length} articles`);
 
-    const scored = await scoreArticles(userId, catArticles, briefingInstructions);
-    const deduped = deduplicateArticles(scored);
-    const filtered = deduped.filter(a => a.score >= 4).sort((a, b) => b.score - a.score).slice(0, 40);
+    try {
+      const scored = await scoreArticles(userId, catArticles, briefingInstructions);
+      const deduped = deduplicateArticles(scored);
+      const filtered = deduped.filter(a => a.score >= 4).sort((a, b) => b.score - a.score).slice(0, 40);
 
-    if (filtered.length === 0) continue;
+      if (filtered.length === 0) continue;
 
-    const items = await generateDigestFromArticles(
-      userId,
-      filtered,
-      lang,
-      briefingInstructions
-    );
+      const generated = await generateDigestFromArticles(
+        userId,
+        filtered,
+        lang,
+        briefingInstructions
+      );
 
-    if (items.length > 0) {
-      items.sort((a, b) => (IMPACT_ORDER[a.impact] ?? 4) - (IMPACT_ORDER[b.impact] ?? 4));
-      results.push({
-        categoryName: cat.categoryName,
-        items,
-        totalArticles: cat.articles.length,
-      });
+      if (generated.items.length > 0) {
+        generated.items.sort((a, b) => (IMPACT_ORDER[a.impact] ?? 4) - (IMPACT_ORDER[b.impact] ?? 4));
+        results.push({
+          categoryName: cat.categoryName,
+          items: generated.items,
+          totalArticles: cat.articles.length,
+        });
+      }
+      if (generated.incompleteReason) {
+        incompleteReason = generated.incompleteReason;
+        break;
+      }
+    } catch (err) {
+      const planErr = err instanceof PlanError ? err : unwrapPlanError(err);
+      if (planErr?.reason === "usage_limit" && results.length > 0) {
+        incompleteReason = "usage_limit";
+        break;
+      }
+      throw planErr ?? err;
     }
   }
 
-  return results.length > 0 ? results : null;
+  return results.length > 0 ? { sections: results, incompleteReason } : null;
 }
 
 // ── Category Suggestion ─────────────────────────────────────────────

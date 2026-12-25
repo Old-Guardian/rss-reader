@@ -234,6 +234,7 @@ model AISettings {
   briefingCategories String[] @default([])
   registryMigratedAt DateTime?
   customInstructions String @default("")
+  lastPlanFailedSlot String?
 
   userId String @unique
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -250,6 +251,7 @@ model Digest {
   source    String   @default("web") // "web" | "telegram" | "scheduled"
   structured Json    // StructuredDigestResult[]
   htmlDigest String?  @db.Text
+  incompleteReason String? // "usage_limit" when the briefing was cut short
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -451,6 +453,8 @@ model ChatGPTPlanConnection {
   pendingExpiresAt     DateTime?
   revision             Int       @default(0) // bumped when a disconnect/start invalidates in-flight work
   connectedAt          DateTime?
+  scheduledUseAllowedAt DateTime? // when the user agreed to background briefings
+  briefingNoticeReasons String[] @default([]) // notified failure reasons not yet recovered
 
   provider AIProvider @relation(fields: [providerId], references: [id], onDelete: Cascade)
 

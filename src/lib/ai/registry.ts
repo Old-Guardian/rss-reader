@@ -120,6 +120,7 @@ export async function listProviders(userId: string): Promise<AIProviderDTO[]> {
             refreshToken: true,
             pendingSignIn: true,
             pendingExpiresAt: true,
+            scheduledUseAllowedAt: true,
           },
         },
       },

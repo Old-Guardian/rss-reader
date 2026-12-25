@@ -3,6 +3,9 @@ import { subHours } from "date-fns";
 import { prisma } from "@/lib/prisma";
 import { generateDailyDigest, type StructuredDigestResult } from "@/lib/ai/summarizer";
 import { isTaskUsingPlanModel } from "@/lib/ai/registry";
+import { CHATGPT_PLAN_KIND } from "@/lib/ai/chatgpt-plan/config";
+import { markPlanBriefingRecovered } from "@/lib/ai/chatgpt-plan/briefing-notice";
+import type { DigestIncompleteReason } from "@/lib/ai/digest-shared";
 import { formatStructuredDigest } from "@/lib/telegram/bot";
 import { UNCATEGORIZED_ID } from "@/lib/article-scope";
 import { dateKeyInTz, resolveTimezone } from "@/lib/timezone";
@@ -40,21 +43,28 @@ export type GenerateDigestResult =
       createdAt: Date;
       structured: StructuredDigestResult[];
       html: string;
+      incompleteReason: DigestIncompleteReason | null;
     }
   | { ok: false; reason: "no-articles" | "ai-failed" | "plan-skipped" };
 
 export type DigestTrigger = "manual" | "scheduled";
 
 /**
- * Scheduled briefings never use a ChatGPT plan model: scoring uses the summary
- * task model and writing uses the briefing task model.
+ * Scheduled briefings need explicit consent to use a ChatGPT plan model
+ * (scoring uses the summary task model, writing uses the briefing task model).
  */
 export async function isScheduledBriefingPlanBlocked(
   userId: string
 ): Promise<boolean> {
   const summaryUsesPlan = await isTaskUsingPlanModel(userId, "summary");
-  if (summaryUsesPlan) return true;
-  return isTaskUsingPlanModel(userId, "briefing");
+  const briefingUsesPlan =
+    !summaryUsesPlan && (await isTaskUsingPlanModel(userId, "briefing"));
+  if (!summaryUsesPlan && !briefingUsesPlan) return false;
+  const connection = await prisma.chatGPTPlanConnection.findFirst({
+    where: { provider: { userId, kind: CHATGPT_PLAN_KIND } },
+    select: { scheduledUseAllowedAt: true },
+  });
+  return !connection?.scheduledUseAllowedAt;
 }
 
 /**
@@ -100,7 +110,7 @@ export async function generateAndStoreDigest(opts: {
     (await prisma.aISettings.findUnique({ where: { userId }, select: { language: true } }))?.language ||
     "en";
 
-  const results = await generateDailyDigest(
+  const generated = await generateDailyDigest(
     articles.map((a: (typeof articles)[number]) => ({
       title: a.title,
       summary: a.aiSummary || a.summary,
@@ -110,9 +120,11 @@ export async function generateAndStoreDigest(opts: {
     language,
     userId
   );
-  if (!results) return { ok: false, reason: "ai-failed" };
+  if (!generated) return { ok: false, reason: "ai-failed" };
+  const results = generated.sections;
+  const incompleteReason = generated.incompleteReason;
 
-  const html = formatStructuredDigest(results, language);
+  const html = formatStructuredDigest(results, language, incompleteReason);
   const saved = await prisma.digest.create({
     data: {
       userId,
@@ -121,8 +133,17 @@ export async function generateAndStoreDigest(opts: {
       source,
       structured: results as unknown as Prisma.InputJsonValue,
       htmlDigest: html,
+      incompleteReason,
     },
   });
+  await markPlanBriefingRecovered(userId, incompleteReason);
 
-  return { ok: true, id: saved.id, createdAt: saved.createdAt, structured: results, html };
+  return {
+    ok: true,
+    id: saved.id,
+    createdAt: saved.createdAt,
+    structured: results,
+    html,
+    incompleteReason,
+  };
 }

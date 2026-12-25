@@ -113,6 +113,7 @@ export async function serializeProvider(provider: {
           refreshToken: true,
           pendingSignIn: true,
           pendingExpiresAt: true,
+          scheduledUseAllowedAt: true,
         },
       }),
       prisma.user.count(),

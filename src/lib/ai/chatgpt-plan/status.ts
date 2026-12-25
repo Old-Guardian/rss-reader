@@ -13,6 +13,7 @@ export interface PlanConnectionDTO {
   usageUrl: string;
   pendingExpiresAt: string | null;
   issuedClientRegistered: boolean;
+  scheduledUseAllowed: boolean;
   affectedTasks?: AITask[];
   affectedAgents?: Array<{ id: string; name: string }>;
 }
@@ -24,6 +25,7 @@ export interface PlanConnectionState {
   refreshToken: string | null;
   pendingSignIn: string | null;
   pendingExpiresAt: Date | null;
+  scheduledUseAllowedAt: Date | null;
 }
 
 export function computePlanStatus(
@@ -66,5 +68,6 @@ export function buildPlanConnectionDTO(
         ? connection.pendingExpiresAt.toISOString()
         : null,
     issuedClientRegistered: Boolean(connection?.clientId),
+    scheduledUseAllowed: Boolean(connection?.scheduledUseAllowedAt),
   };
 }

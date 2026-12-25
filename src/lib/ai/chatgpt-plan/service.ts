@@ -30,6 +30,7 @@ import {
   ensurePlanConnectionRow,
   getPlanProviderForUser,
   readPendingAuthorizeContext,
+  setScheduledUseAllowed,
   startPendingSignIn,
 } from "./store";
 import { buildPlanConnectionDTO, type PlanConnectionDTO } from "./status";
@@ -462,6 +463,14 @@ export async function disconnectPlan(
   return disconnectPlanConnection({ userId, providerId });
 }
 
+export async function setPlanScheduledUse(
+  userId: string,
+  providerId: string,
+  allowed: boolean
+): Promise<boolean> {
+  return setScheduledUseAllowed({ userId, providerId, allowed });
+}
+
 export async function getPlanConnectionStatus(
   userId: string,
   providerId: string
@@ -486,6 +495,7 @@ export async function planProviderStatusForUser(
           refreshToken: true,
           pendingSignIn: true,
           pendingExpiresAt: true,
+          scheduledUseAllowedAt: true,
         },
       },
     },

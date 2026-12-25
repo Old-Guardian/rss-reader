@@ -172,10 +172,10 @@ function ScheduleCard({ active }: { active: boolean }) {
       {planBlocked && (
         <div className="py-4">
           <Note tone="warning">
-            Automatic briefings are skipped while the Summary or Daily briefing task
-            uses a ChatGPT plan model. You can still generate a briefing by hand on the
-            Briefing page, or choose another model for those tasks in AI provider
-            settings.
+            Automatic briefings on the web and Telegram are skipped because the Summary
+            or Daily briefing task uses a ChatGPT plan model and the scheduled-briefing
+            switch is off. Turn on “Allow scheduled briefings to use plan allowance” in
+            AI provider settings, or choose another model for those tasks.
           </Note>
         </div>
       )}

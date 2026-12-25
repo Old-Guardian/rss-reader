@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -37,7 +37,7 @@ import {
   effortLabel,
   type EffortLevel,
 } from "@/lib/ai/effort";
-import { Note, PasswordInput, Select, SettingsCard, StatusBadge } from "./primitives";
+import { Note, PasswordInput, Select, SettingRow, SettingsCard, StatusBadge } from "./primitives";
 import {
   formatContext,
   KIND_META,
@@ -78,13 +78,19 @@ function ChatGPTPlanCard({
   onDelete: (provider: ProviderDTO) => void;
   onChanged: () => Promise<void>;
 }) {
+  const uid = useId();
   const [busy, setBusy] = useState<"authorize" | "callback" | "disconnect" | null>(null);
+  const [savingScheduledUse, setSavingScheduledUse] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [callbackUrl, setCallbackUrl] = useState("");
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
 
   const status: PlanStatus = provider?.plan?.status ?? "not_connected";
   const statusMeta = PLAN_STATUS_META[status];
+  const scheduledUseAllowed = Boolean(provider?.plan?.scheduledUseAllowed);
+  const showScheduledUse =
+    status === "connected" ||
+    ((status === "paused" || status === "needs_reconnect") && scheduledUseAllowed);
   // A reconnect also waits for the pasted URL, while the status stays
   // "needs_reconnect".
   const awaitingUrl =
@@ -175,6 +181,30 @@ function ChatGPTPlanCard({
       setError("Couldn't reach the server");
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function updateScheduledUse(allowed: boolean) {
+    if (!provider || savingScheduledUse) return;
+    setSavingScheduledUse(true);
+    try {
+      const res = await fetch(
+        `/api/ai/providers/${provider.id}/plan/scheduled-use`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ allowed }),
+        }
+      );
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(d.error || "Couldn't update scheduled briefings");
+      }
+      await onChanged();
+    } catch {
+      toast.error("Couldn't reach the server");
+    } finally {
+      setSavingScheduledUse(false);
     }
   }
 
@@ -397,6 +427,21 @@ function ChatGPTPlanCard({
             </Button>
           )}
 
+          {showScheduledUse && provider && (
+            <SettingRow
+              label="Allow scheduled briefings to use plan allowance"
+              description="Scheduled briefings run in the background without you, on the web and Telegram, and count against your plan. Off by default; turning off takes effect from the next briefing, and disconnecting turns it off."
+              htmlFor={`${uid}-scheduled-use`}
+            >
+              <Switch
+                id={`${uid}-scheduled-use`}
+                checked={scheduledUseAllowed}
+                disabled={savingScheduledUse}
+                onCheckedChange={(v: boolean) => updateScheduledUse(v)}
+              />
+            </SettingRow>
+          )}
+
           {provider && provider.models.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {provider.models.map((m) => (
@@ -457,7 +502,7 @@ function ChatGPTPlanCard({
       <ConfirmDialog
         open={confirmDisconnect}
         title="Disconnect ChatGPT plan?"
-        description="This removes the saved tokens from Feed2040 and tries to revoke access. Your registration, models, tasks and agents are kept so you can reconnect later."
+        description="This removes the saved tokens from Feed2040 and tries to revoke access. Your registration, models, tasks and agents are kept so you can reconnect later. The scheduled briefing switch will be turned off."
         confirmLabel="Disconnect"
         loading={busy === "disconnect"}
         onCancel={() => setConfirmDisconnect(false)}

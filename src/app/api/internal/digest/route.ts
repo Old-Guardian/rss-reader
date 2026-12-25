@@ -43,6 +43,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
         source: d.source,
         structured: d.structured,
         htmlDigest: d.htmlDigest,
+        incompleteReason: d.incompleteReason,
         createdAt: d.createdAt,
       })),
     });

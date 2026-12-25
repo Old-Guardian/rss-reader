@@ -1,6 +1,7 @@
 import { Telegraf } from "telegraf";
 import { getSecretKey, resolveSecretKey, SETTING_KEYS } from "@/lib/settings";
 import type { StructuredDigestResult } from "@/lib/ai/summarizer";
+import { digestIncompleteNotice } from "@/lib/ai/digest-shared";
 
 const botCache = new Map<string, Telegraf>();
 const MAX_BOT_CACHE = 50;
@@ -117,7 +118,8 @@ const IMPACT_EMOJI: Record<string, string> = {
 
 export function formatStructuredDigest(
   results: StructuredDigestResult[],
-  lang: string
+  lang: string,
+  incompleteReason?: string | null
 ): string {
   const now = new Date();
   const dateStr = now.toLocaleDateString("en-US", {
@@ -141,6 +143,12 @@ export function formatStructuredDigest(
   lines.push(`📋 <b>DAILY BRIEFING</b> — ${esc(dateStr)}`);
   lines.push("━━━━━━━━━━━━━━━━━━━━━━");
   lines.push("");
+
+  const incompleteNotice = digestIncompleteNotice(incompleteReason);
+  if (incompleteNotice) {
+    lines.push(`⚠️ <i>${esc(incompleteNotice)}</i>`);
+    lines.push("");
+  }
 
   for (const section of results) {
     const icon = "📌";
