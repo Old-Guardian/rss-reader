@@ -37,7 +37,7 @@ import {
   effortLabel,
   type EffortLevel,
 } from "@/lib/ai/effort";
-import { Note, PasswordInput, Select, SettingRow, SettingsCard, StatusBadge } from "./primitives";
+import { Note, PasswordInput, Select, SettingsCard, StatusBadge } from "./primitives";
 import {
   formatContext,
   KIND_META,
@@ -428,18 +428,29 @@ function ChatGPTPlanCard({
           )}
 
           {showScheduledUse && provider && (
-            <SettingRow
-              label="Allow scheduled briefings to use plan allowance"
-              description="Scheduled briefings run in the background without you, on the web and Telegram, and count against your plan. Off by default; turning off takes effect from the next briefing, and disconnecting turns it off."
-              htmlFor={`${uid}-scheduled-use`}
-            >
+            <div className="flex items-start justify-between gap-4 border-t border-border pt-4">
+              <div className="min-w-0">
+                <label
+                  htmlFor={`${uid}-scheduled-use`}
+                  className="text-sm font-medium text-foreground"
+                >
+                  Allow scheduled briefings to use plan allowance
+                </label>
+                <p className="mt-0.5 text-[13px] leading-relaxed text-muted-foreground">
+                  Scheduled briefings, on the web and Telegram, run in the background
+                  without you and count against your plan. Turning this off takes effect
+                  from the next briefing. Disconnecting also turns it off.
+                </p>
+              </div>
               <Switch
                 id={`${uid}-scheduled-use`}
+                aria-label="Allow scheduled briefings to use plan allowance"
                 checked={scheduledUseAllowed}
                 disabled={savingScheduledUse}
                 onCheckedChange={(v: boolean) => updateScheduledUse(v)}
+                className="mt-0.5"
               />
-            </SettingRow>
+            </div>
           )}
 
           {provider && provider.models.length > 0 && (
