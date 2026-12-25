@@ -61,6 +61,10 @@ import { buildAndSendDigest } from "@/lib/telegram/digest-builder";
 import { createToolContext } from "@/lib/ai/tools/types";
 import { buildToolSet } from "@/lib/ai/tools/registry";
 import { createStepToolBudget } from "@/lib/ai/tools/helpers";
+import {
+  runBriefingChild,
+  runBriefingScenarios,
+} from "./chatgpt-plan-test/briefing-scenarios";
 
 function assertSafeTestDatabase(): string {
   const raw = process.env.DATABASE_URL;
@@ -315,6 +319,54 @@ async function spawnRefreshChild(
   });
 }
 
+async function spawnBriefingChild(
+  args: string[]
+): Promise<{
+  ok: boolean;
+  result?: Record<string, unknown>;
+  output: string;
+}> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      process.platform === "win32" ? "npx.cmd" : "npx",
+      ["--no-install", "tsx", __filename, "--child-briefing", ...args],
+      {
+        cwd: process.cwd(),
+        env: process.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      }
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d: Buffer) => {
+      stdout += d.toString();
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      stderr += d.toString();
+    });
+    const timeout = setTimeout(() => child.kill("SIGKILL"), 60_000);
+    child.on("close", () => {
+      clearTimeout(timeout);
+      const line = stdout
+        .split(/\r?\n/)
+        .find((l) => l.startsWith("CHILD_RESULT "));
+      if (line) {
+        try {
+          const parsed = JSON.parse(line.slice("CHILD_RESULT ".length)) as Record<
+            string,
+            unknown
+          > & { ok?: boolean };
+          resolve({ ok: parsed.ok === true, result: parsed, output: stdout + stderr });
+          return;
+        } catch {
+          /* fall through */
+        }
+      }
+      resolve({ ok: false, output: stdout + stderr });
+    });
+  });
+}
+
 function mergeMeta(
   existing: StoredMessagePart["providerMetadata"],
   incoming: unknown
@@ -499,6 +551,27 @@ async function collectStreamError(
 }
 
 // ── child mode ───────────────────────────────────────────────────────────
+
+const briefingChildIndex = process.argv.indexOf("--child-briefing");
+if (briefingChildIndex !== -1) {
+  assertSafeTestDatabase();
+  const childArgs = process.argv.slice(briefingChildIndex + 1);
+  void (async () => {
+    try {
+      const result = await runBriefingChild(childArgs);
+      console.log(`CHILD_RESULT ${JSON.stringify({ ok: true, ...result })}`);
+      process.exit(0);
+    } catch (err) {
+      console.log(
+        `CHILD_RESULT ${JSON.stringify({
+          ok: false,
+          reason: err instanceof Error ? err.message : String(err),
+        })}`
+      );
+      process.exit(1);
+    }
+  })();
+}
 
 const childIndex = process.argv.indexOf("--child-refresh");
 if (childIndex !== -1) {
@@ -1520,6 +1593,17 @@ async function runMain(): Promise<boolean> {
         );
       }
 
+      await runBriefingScenarios({
+        checks,
+        mock,
+        userId,
+        providerId: mainProvider,
+        planModelRowId: mainModel.id,
+        planModelId: mainModel.modelId,
+        otherProviderId: other.providerId,
+        otherModelRowId: other.modelId,
+        spawnChild: spawnBriefingChild,
+      });
     }
   } catch (err) {
     checks.fail(
@@ -1542,7 +1626,7 @@ async function expiryCheckSetup(providerId: string): Promise<void> {
 }
 
 // Only run main when not in child mode.
-if (childIndex === -1) {
+if (childIndex === -1 && briefingChildIndex === -1) {
   runMain()
     .then((ok) => process.exit(ok ? 0 : 1))
     .catch((err) => {
