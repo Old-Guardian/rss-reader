@@ -12,6 +12,7 @@ import {
 } from "./effort";
 import { ensureRegistry, resolveServerCredentials } from "./legacy-migration";
 import { effectiveProviderKind } from "./provider-kind";
+import { buildOpenCodeHeaders, createOpenCodeFetch } from "./opencode-headers";
 import { createPlanLanguageModel } from "./chatgpt-plan/model";
 import { assertPlanConnectionUsable } from "./chatgpt-plan/service";
 import { CHATGPT_PLAN_KIND } from "./chatgpt-plan/config";
@@ -176,7 +177,8 @@ export async function listProviders(userId: string): Promise<AIProviderDTO[]> {
 
 async function resolveProviderRuntime(
   providerRecord: AIProviderRecord,
-  modelId: string
+  modelId: string,
+  conversationId?: string | null
 ): Promise<{ model: LanguageModel; effectiveKind: ProviderKind }> {
   const storedKind = providerRecord.kind as ProviderKind;
 
@@ -226,9 +228,13 @@ async function resolveProviderRuntime(
   }
 
   if (kind === "openai") {
+    const headers = buildOpenCodeHeaders(baseUrl, conversationId);
     const provider = createOpenAI({
       apiKey: apiKey || "ollama",
       ...(baseUrl ? { baseURL: baseUrl } : {}),
+      ...(headers
+        ? { headers, fetch: createOpenCodeFetch(headers) }
+        : {}),
     });
     return { model: provider(modelId), effectiveKind: kind };
   }
@@ -237,9 +243,13 @@ async function resolveProviderRuntime(
     if (!apiKey) {
       throw new Error(`API key is missing for provider "${providerRecord.name}"`);
     }
+    const headers = buildOpenCodeHeaders(baseUrl, conversationId);
     const provider = createAnthropic({
       apiKey,
       ...(baseUrl ? { baseURL: baseUrl } : {}),
+      ...(headers
+        ? { headers, fetch: createOpenCodeFetch(headers) }
+        : {}),
     });
     return { model: provider(modelId), effectiveKind: kind };
   }
@@ -248,10 +258,14 @@ async function resolveProviderRuntime(
   if (!baseUrl) {
     throw new Error(`Base URL is required for provider "${providerRecord.name}"`);
   }
+  const headers = buildOpenCodeHeaders(baseUrl, conversationId);
   const provider = createOpenAICompatible({
     name: "compat",
     baseURL: baseUrl,
     apiKey: apiKey || "ollama",
+    ...(headers
+      ? { headers, fetch: createOpenCodeFetch(headers) }
+      : {}),
   });
   return { model: provider(modelId), effectiveKind: kind };
 }
@@ -324,7 +338,8 @@ async function selectTaskModel(
 }
 
 async function resolveModelSelection(
-  selection: TaskModelSelection
+  selection: TaskModelSelection,
+  conversationId?: string | null
 ): Promise<ResolvedTaskModel> {
   const { record, requestedEffort } = selection;
   if (record.provider.kind === CHATGPT_PLAN_KIND && !record.available) {
@@ -332,7 +347,8 @@ async function resolveModelSelection(
   }
   const { model, effectiveKind } = await resolveProviderRuntime(
     record.provider,
-    record.modelId
+    record.modelId,
+    conversationId
   );
   const effort = resolveEffort(record, requestedEffort);
   const providerOptions = effortToProviderOptions(effectiveKind, record, effort);
@@ -353,12 +369,13 @@ async function resolveModelSelection(
  */
 export async function resolveTaskModel(
   userId: string,
-  task: AITask
+  task: AITask,
+  options: { conversationId?: string | null } = {}
 ): Promise<ResolvedTaskModel | null> {
   await ensureRegistry(userId);
   const selection = await selectTaskModel(userId, task);
   if (!selection) return null;
-  return resolveModelSelection(selection);
+  return resolveModelSelection(selection, options.conversationId);
 }
 
 /**
@@ -368,10 +385,16 @@ export async function resolveTaskModel(
  */
 export async function resolveChatModel(
   userId: string,
-  options: { modelId?: string; effort?: EffortLevel } = {}
+  options: {
+    modelId?: string;
+    effort?: EffortLevel;
+    conversationId?: string | null;
+  } = {}
 ): Promise<ResolvedTaskModel | null> {
   if (!options.modelId) {
-    return resolveTaskModel(userId, "chat");
+    return resolveTaskModel(userId, "chat", {
+      conversationId: options.conversationId,
+    });
   }
 
   await ensureRegistry(userId);
@@ -383,10 +406,13 @@ export async function resolveChatModel(
     throw new AIModelNotFoundError();
   }
 
-  return resolveModelSelection({
-    record,
-    requestedEffort: options.effort ?? record.defaultEffort,
-  });
+  return resolveModelSelection(
+    {
+      record,
+      requestedEffort: options.effort ?? record.defaultEffort,
+    },
+    options.conversationId
+  );
 }
 
 export interface ChatModelPrecedenceOptions {
@@ -394,6 +420,7 @@ export interface ChatModelPrecedenceOptions {
   manualEffort?: EffortLevel;
   lastReply?: { modelId?: string | null; effort?: string | null };
   agentDefault?: { modelId?: string | null; effort?: string | null };
+  conversationId?: string | null;
 }
 
 /**
@@ -410,6 +437,7 @@ export async function resolveChatModelWithPrecedence(
     return resolveChatModel(userId, {
       modelId: options.manualModelId,
       effort: options.manualEffort,
+      conversationId: options.conversationId,
     });
   }
 
@@ -437,7 +465,7 @@ export async function resolveChatModelWithPrecedence(
 
   for (const candidate of candidates) {
     try {
-      return await resolveModelSelection(candidate);
+      return await resolveModelSelection(candidate, options.conversationId);
     } catch (err) {
       if (err instanceof PlanError || unwrapPlanError(err)) throw err;
       lastError = err;
@@ -450,7 +478,7 @@ export async function resolveChatModelWithPrecedence(
     return null;
   }
   try {
-    return await resolveModelSelection(chatSelection);
+    return await resolveModelSelection(chatSelection, options.conversationId);
   } catch (err) {
     if (err instanceof PlanError || unwrapPlanError(err)) throw err;
     lastError = err;

@@ -1419,6 +1419,7 @@ async function runMain(): Promise<boolean> {
         const compactionErr = await expectFailure(() =>
           runCompaction({
             userId,
+            conversationId: "compaction-test-conversation",
             selectedModelId: other.modelId,
             selectedContextLength: 128000,
             lastReplyModelId: mainModel.id,

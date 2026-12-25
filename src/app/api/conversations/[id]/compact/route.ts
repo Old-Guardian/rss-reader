@@ -135,6 +135,7 @@ export async function POST(
     let resolved;
     try {
       resolved = await resolveChatModelWithPrecedence(userId, {
+        conversationId: conv.id,
         manualModelId: body.modelId,
         manualEffort: body.effort,
         lastReply: lastReplyForModel
@@ -201,6 +202,7 @@ export async function POST(
     try {
       result = await runCompaction({
         userId,
+        conversationId: conv.id,
         selectedModelId: resolved.record.id,
         selectedContextLength: resolved.record.contextLength,
         lastReplyModelId: lastAssistant?.modelId ?? null,
