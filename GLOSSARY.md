@@ -18,6 +18,10 @@ _Avoid_: Workspace, corpus
 An AI service a user has connected with an endpoint and credentials, such as OpenAI, Anthropic or an OpenAI-compatible server. A user can connect several.
 _Avoid_: Endpoint, backend, key
 
+**Plan connection**:
+A user's authorization for the app to use the allowance of their own AI plan, such as ChatGPT Plus. It serves as a provider's credentials in place of an API key.
+_Avoid_: Subscription (a user subscribes to feeds), login, account link
+
 **Model**:
 One model that a provider offers and the user has enabled, along with what it can do (context length, reasoning, tools) and its default reasoning effort.
 _Avoid_: Engine
