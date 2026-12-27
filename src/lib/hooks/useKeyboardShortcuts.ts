@@ -6,6 +6,15 @@ type ShortcutMap = Record<string, () => void>;
 export function useKeyboardShortcuts(shortcuts: ShortcutMap) {
   const handler = useCallback(
     (e: KeyboardEvent) => {
+      // Leave keys to open Select/Combobox popups (including Escape and
+      // typing in the combobox search input).
+      if (
+        document.querySelector(
+          '[data-slot="select-content"][data-open], [data-slot="combobox-content"][data-open]'
+        )
+      ) {
+        return;
+      }
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||

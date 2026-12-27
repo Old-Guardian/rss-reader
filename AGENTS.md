@@ -86,6 +86,7 @@ The runner image copies only `.next/standalone` plus an explicit list of `node_m
 
 - Commit messages use a `type: Sentence-case summary` style (`feat:`, `fix:`, `ui:`, `docs:`, `chore:`, `build:`).
 - UI components come from shadcn/ui in `src/components/ui` (Base UI primitives, `components.json`). Import with the `@/` alias for `src/`.
+- Use `@/components/ui/select` (or `Select` in `src/components/settings/primitives.tsx`) for ordinary dropdowns and `ModelPicker` (`src/components/ai/ModelPicker.tsx`) for AI model selection instead of native `<select>`.
 
 ## Agent skills
 

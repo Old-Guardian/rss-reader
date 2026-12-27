@@ -241,20 +241,15 @@ function ReadingCard() {
       >
         <Select
           id="read-lang"
+          options={LANGUAGES}
           value={lang}
-          onChange={(e) => {
-            setPicked(e.target.value);
-            localStorage.setItem("translateLanguage", e.target.value);
+          onValueChange={(next) => {
+            setPicked(next);
+            localStorage.setItem("translateLanguage", next);
             toast.success("Translation language saved");
           }}
           className="max-w-sm"
-        >
-          {LANGUAGES.map((l) => (
-            <option key={l.value} value={l.value}>
-              {l.label}
-            </option>
-          ))}
-        </Select>
+        />
       </SettingRow>
     </SettingsCard>
   );

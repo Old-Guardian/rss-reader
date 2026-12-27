@@ -1,8 +1,15 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useId, useRef } from "react";
 import { X, ExternalLink, Loader2, AlertTriangle, Clock, Rss } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
 const INTERVAL_OPTIONS = [
   { value: 0, label: "Use global setting" },
@@ -44,6 +51,7 @@ export function FeedEditDialog({ open, feedId, initialTitle, onSave, onClose }: 
   const [loadingMeta, setLoadingMeta] = useState(true);
   const [meta, setMeta] = useState<FeedMeta | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const intervalId = useId();
 
   useEffect(() => {
     if (open) {
@@ -68,7 +76,15 @@ export function FeedEditDialog({ open, feedId, initialTitle, onSave, onClose }: 
   useEffect(() => {
     if (!open) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (
+        document.querySelector(
+          '[data-slot="select-content"][data-open], [data-slot="combobox-content"][data-open]'
+        )
+      ) {
+        return;
+      }
+      onClose();
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
@@ -189,17 +205,31 @@ export function FeedEditDialog({ open, feedId, initialTitle, onSave, onClose }: 
 
             {/* Refresh Interval */}
             <div>
-              <label className="text-xs font-medium text-muted-foreground">Refresh Interval</label>
+              <label htmlFor={intervalId} className="text-xs font-medium text-muted-foreground">
+                Refresh Interval
+              </label>
               <p className="text-[10px] text-muted-foreground mt-0.5 mb-1.5">How often this feed should be checked for new articles</p>
-              <select
+              <Select
+                items={INTERVAL_OPTIONS}
                 value={refreshInterval}
-                onChange={(e) => setRefreshInterval(parseInt(e.target.value, 10))}
-                className="w-full rounded-xl border border-border bg-background px-3 py-2.5 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
+                onValueChange={(value) => {
+                  if (value !== null) setRefreshInterval(value);
+                }}
               >
-                {INTERVAL_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>{opt.label}</option>
-                ))}
-              </select>
+                <SelectTrigger
+                  id={intervalId}
+                  className="h-10 rounded-xl bg-background dark:bg-background dark:hover:bg-accent/50"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {INTERVAL_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
 
             {/* Actions */}

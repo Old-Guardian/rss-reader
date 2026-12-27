@@ -42,6 +42,7 @@ import {
   isCatalogToolName,
   type ToolKind,
 } from "@/lib/ai/tools/catalog";
+import { ModelPicker } from "@/components/ai/ModelPicker";
 import { Note, SaveBar, Select, SettingRow, SettingsCard, StatusBadge } from "./primitives";
 import type { AgentSettingDTO, ProviderDTO } from "./ai-types";
 
@@ -572,28 +573,17 @@ function AgentEditorDialog({
               <label htmlFor={`${uid}-model`} className="text-sm font-medium">
                 Default model
               </label>
-              <Select
+              <ModelPicker
                 id={`${uid}-model`}
+                aria-label="Default model"
+                providers={providers}
                 value={modelId ?? ""}
-                onChange={(e) => {
-                  const next = e.target.value || null;
-                  setModelId(next);
+                emptyOptionLabel="Use chat default"
+                onValueChange={(value) => {
+                  setModelId(value || null);
                   setEffort(null);
                 }}
-              >
-                <option value="">Use chat default</option>
-                {providers
-                  .filter((provider) => provider.models.length > 0)
-                  .map((provider) => (
-                    <optgroup key={provider.id} label={provider.name}>
-                      {provider.models.map((model) => (
-                        <option key={model.id} value={model.id}>
-                          {model.displayName || model.modelId}
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-              </Select>
+              />
             </div>
 
             {selectedModelInfo && effortOptions.length > 0 && (
@@ -603,18 +593,18 @@ function AgentEditorDialog({
                 </label>
                 <Select
                   id={`${uid}-effort`}
+                  options={[
+                    { value: "", label: "Model default" },
+                    ...effortOptions.map((option) => ({
+                      value: option,
+                      label: effortLabel(option, selectedModelInfo.model.reasoningStyle),
+                    })),
+                  ]}
                   value={effort ?? ""}
-                  onChange={(e) =>
-                    setEffort((e.target.value || null) as EffortLevel | null)
+                  onValueChange={(value) =>
+                    setEffort((value || null) as EffortLevel | null)
                   }
-                >
-                  <option value="">Model default</option>
-                  {effortOptions.map((option) => (
-                    <option key={option} value={option}>
-                      {effortLabel(option, selectedModelInfo.model.reasoningStyle)}
-                    </option>
-                  ))}
-                </Select>
+                />
               </div>
             )}
           </div>

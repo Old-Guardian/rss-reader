@@ -971,13 +971,14 @@ function ProviderEditorDialog({
               </label>
               <Select
                 id="prov-kind"
+                options={[
+                  { value: "openai", label: "OpenAI (Responses API)" },
+                  { value: "anthropic", label: "Anthropic (native)" },
+                  { value: "openai-compatible", label: "OpenAI compatible" },
+                ]}
                 value={kind}
-                onChange={(e) => handleKindChange(e.target.value as ProviderKind)}
-              >
-                <option value="openai">OpenAI (Responses API)</option>
-                <option value="anthropic">Anthropic (native)</option>
-                <option value="openai-compatible">OpenAI compatible</option>
-              </Select>
+                onValueChange={(value) => handleKindChange(value as ProviderKind)}
+              />
             </div>
           )}
 
@@ -1464,6 +1465,7 @@ function ModelCapabilityEditor({
   onSaved: () => Promise<void>;
   onCancel: () => void;
 }) {
+  const uid = useId();
   const [displayName, setDisplayName] = useState(model.displayName ?? "");
   const [contextLength, setContextLength] = useState(
     model.contextLength ? String(model.contextLength) : ""
@@ -1599,18 +1601,23 @@ function ModelCapabilityEditor({
           />
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor={`${uid}-reasoning-style`}
+            className="text-xs font-medium text-muted-foreground"
+          >
             Reasoning style
           </label>
           <Select
+            id={`${uid}-reasoning-style`}
+            options={[
+              { value: "", label: "None" },
+              { value: "effort", label: "Effort levels" },
+              { value: "budget", label: "Token budget" },
+              { value: "toggle", label: "Toggle (Off / On)" },
+            ]}
             value={reasoningStyle}
-            onChange={(e) => setReasoningStyle(e.target.value)}
-          >
-            <option value="">None</option>
-            <option value="effort">Effort levels</option>
-            <option value="budget">Token budget</option>
-            <option value="toggle">Toggle (Off / On)</option>
-          </Select>
+            onValueChange={setReasoningStyle}
+          />
         </div>
         {reasoningStyle === "effort" && (
           <div className="space-y-1">
@@ -1627,19 +1634,21 @@ function ModelCapabilityEditor({
         )}
         {previewEfforts.length > 0 && (
           <div className="space-y-1">
-            <label className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor={`${uid}-default-effort`}
+              className="text-xs font-medium text-muted-foreground"
+            >
               Default effort
             </label>
             <Select
+              id={`${uid}-default-effort`}
+              options={previewEfforts.map((eff) => ({
+                value: eff,
+                label: effortLabel(eff, (reasoningStyle || null) as ReasoningStyle),
+              }))}
               value={previewEfforts.includes(defaultEffort) ? defaultEffort : previewEfforts[0]}
-              onChange={(e) => setDefaultEffort(e.target.value as EffortLevel)}
-            >
-              {previewEfforts.map((eff) => (
-                <option key={eff} value={eff}>
-                  {effortLabel(eff, (reasoningStyle || null) as ReasoningStyle)}
-                </option>
-              ))}
-            </Select>
+              onValueChange={(value) => setDefaultEffort(value as EffortLevel)}
+            />
           </div>
         )}
       </div>

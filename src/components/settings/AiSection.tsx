@@ -144,16 +144,11 @@ function LanguageCard({
       >
         <Select
           id={`${uid}-lang`}
+          options={LANGUAGES}
           value={language}
-          onChange={(e) => setLanguage(e.target.value)}
+          onValueChange={setLanguage}
           className="max-w-sm"
-        >
-          {LANGUAGES.map((l) => (
-            <option key={l.value} value={l.value}>
-              {l.label}
-            </option>
-          ))}
-        </Select>
+        />
       </SettingRow>
     </SettingsCard>
   );

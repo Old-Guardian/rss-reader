@@ -5,7 +5,15 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import { AlertTriangle, Loader2, Paperclip } from "lucide-react";
 import { toast } from "sonner";
+import { ModelPicker } from "@/components/ai/ModelPicker";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   availableEfforts,
   effortLabel,
@@ -1970,6 +1978,13 @@ export function ConversationView({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing) return;
       if (menuOpenRef.current || popoverOpenRef.current) return;
+      if (
+        document.querySelector(
+          '[data-slot="select-content"][data-open], [data-slot="combobox-content"][data-open]'
+        )
+      ) {
+        return;
+      }
       const panel = document.querySelector("[data-assistant-panel]");
       if (!panel) return;
       const target = event.target instanceof Node ? event.target : null;
@@ -2064,21 +2079,41 @@ export function ConversationView({
                     size={15}
                     className="shrink-0 text-primary"
                   />
-                  <select
-                    id={`agent-picker-${conversationId}`}
-                    aria-label="Agent"
-                    value={newAgentId ?? ""}
-                    disabled={!agentsLoaded}
-                    onChange={(e) => setNewAgentId(e.target.value || null)}
-                    className="h-8 min-w-0 flex-1 rounded-lg border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50"
-                  >
-                    <option value="">{READING_ASSISTANT_NAME}</option>
-                    {agents.map((agent) => (
-                      <option key={agent.id} value={agent.id}>
-                        {agent.name}
-                      </option>
-                    ))}
-                  </select>
+                  {(() => {
+                    const agentOptions = [
+                      { value: "", label: READING_ASSISTANT_NAME },
+                      ...agents.map((agent) => ({
+                        value: agent.id,
+                        label: agent.name,
+                      })),
+                    ];
+                    return (
+                      <Select
+                        items={agentOptions}
+                        value={newAgentId ?? ""}
+                        disabled={!agentsLoaded}
+                        onValueChange={(value) => {
+                          if (value !== null) setNewAgentId(value || null);
+                        }}
+                      >
+                        <SelectTrigger
+                          id={`agent-picker-${conversationId}`}
+                          aria-label="Agent"
+                          size="sm"
+                          className="h-8 min-w-0 flex-1 rounded-lg bg-background text-xs dark:bg-background dark:hover:bg-accent/50"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {agentOptions.map((option) => (
+                            <SelectItem key={option.value} value={option.value}>
+                              {option.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    );
+                  })()}
                 </div>
                 {!agentsLoaded && (
                   <p className="text-[11px] text-muted-foreground">
@@ -2251,41 +2286,44 @@ export function ConversationView({
           toolbar={
             selectedModel && (
               <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                <select
+                <ModelPicker
                   aria-label="Model"
+                  size="compact"
+                  providers={chatModels?.providers ?? []}
                   value={selectedModel.id}
-                  onChange={(e) => handleModelChange(e.target.value)}
-                  className="h-7 min-w-[110px] flex-1 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
-                >
-                  {(chatModels?.providers ?? [])
-                    .filter((p) => p.models.length > 0)
-                    .map((p) => (
-                      <optgroup key={p.id} label={p.name}>
-                        {p.models.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.displayName || m.modelId}
-                            {m.available === false ? " (unavailable)" : ""}
-                          </option>
+                  onValueChange={handleModelChange}
+                  className="flex-1"
+                />
+                {effortOptions.length > 0 && (() => {
+                  const composerEffortOptions = effortOptions.map((eff) => ({
+                    value: eff,
+                    label: effortLabel(eff, selectedModel.reasoningStyle),
+                  }));
+                  return (
+                    <Select
+                      items={composerEffortOptions}
+                      value={selectedEffort ?? ""}
+                      onValueChange={(value) => {
+                        if (value !== null) handleEffortChange(value as EffortLevel);
+                      }}
+                    >
+                      <SelectTrigger
+                        aria-label="Reasoning effort"
+                        size="sm"
+                        className="w-auto max-w-full shrink-0 bg-background px-2 text-[11px] dark:bg-background dark:hover:bg-accent/50"
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {composerEffortOptions.map((option) => (
+                          <SelectItem key={option.value} value={option.value}>
+                            {option.label}
+                          </SelectItem>
                         ))}
-                      </optgroup>
-                    ))}
-                </select>
-                {effortOptions.length > 0 && (
-                  <select
-                    aria-label="Reasoning effort"
-                    value={selectedEffort ?? ""}
-                    onChange={(e) =>
-                      handleEffortChange(e.target.value as EffortLevel)
-                    }
-                    className="h-7 w-auto max-w-full shrink-0 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30"
-                  >
-                    {effortOptions.map((eff) => (
-                      <option key={eff} value={eff}>
-                        {effortLabel(eff, selectedModel.reasoningStyle)}
-                      </option>
-                    ))}
-                  </select>
-                )}
+                      </SelectContent>
+                    </Select>
+                  );
+                })()}
                 {meterEstimate && (
                   <ContextUsageMeter
                     estimate={meterEstimate}
