@@ -5,6 +5,13 @@ import { Check, Copy, Eye, EyeOff, Loader2, Plus, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Select as SelectPrimitive,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 
 /* Shared building blocks for the settings sections: every section is a stack
@@ -117,18 +124,66 @@ export function SaveBar({
   );
 }
 
-const selectBase =
-  "h-9 w-full rounded-lg border border-input bg-transparent px-3 text-sm text-foreground outline-none transition-colors focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 [&>option]:bg-popover [&>option]:text-popover-foreground";
+export interface SelectOption<T extends string | number = string> {
+  value: T;
+  label: string;
+  disabled?: boolean;
+}
 
-export function Select({
+export function Select<T extends string | number = string>({
+  options,
+  value,
+  onValueChange,
+  id,
+  disabled,
   className,
-  children,
-  ...props
-}: React.ComponentProps<"select">) {
+  size,
+  "aria-label": ariaLabel,
+  "aria-invalid": ariaInvalid,
+  "aria-describedby": ariaDescribedBy,
+}: {
+  options: readonly SelectOption<T>[];
+  value: T;
+  onValueChange: (value: T) => void;
+  id?: string;
+  disabled?: boolean;
+  className?: string;
+  size?: "sm" | "default";
+  "aria-label"?: string;
+  "aria-invalid"?: boolean;
+  "aria-describedby"?: string;
+}) {
   return (
-    <select className={cn(selectBase, className)} {...props}>
-      {children}
-    </select>
+    <SelectPrimitive
+      items={options}
+      value={value}
+      disabled={disabled}
+      onValueChange={(next) => {
+        if (next !== null) onValueChange(next as T);
+      }}
+    >
+      <SelectTrigger
+        id={id}
+        size={size}
+        aria-label={ariaLabel}
+        aria-invalid={ariaInvalid}
+        aria-describedby={ariaDescribedBy}
+        className={className}
+      >
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map((option) => (
+          <SelectItem
+            key={String(option.value)}
+            value={option.value}
+            disabled={option.disabled}
+          >
+            {option.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </SelectPrimitive>
   );
 }
 

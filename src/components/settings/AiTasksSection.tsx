@@ -9,6 +9,7 @@ import {
   type EffortLevel,
 } from "@/lib/ai/effort";
 import { TASK_INSTRUCTIONS_MAX } from "@/lib/ai/task-instructions-shared";
+import { ModelPicker } from "@/components/ai/ModelPicker";
 import { SaveBar, Select, SettingRow, SettingsCard } from "./primitives";
 import {
   TASK_META,
@@ -156,52 +157,41 @@ export function AiTasksSection({
               htmlFor={`task-model-${task}`}
             >
               <div className="flex flex-col gap-2 sm:flex-row">
-                <Select
+                <ModelPicker
                   id={`task-model-${task}`}
+                  aria-label={`${label} model`}
+                  providers={providers}
                   value={row.modelId ?? ""}
                   disabled={!hasModels}
-                  onChange={(e) => {
-                    const nextModelId = e.target.value || null;
-                    updateTask(task, { modelId: nextModelId, effort: null });
-                  }}
-                  className="min-w-0 flex-1"
-                >
-                  <option value="">
-                    {task === "chat"
+                  emptyOptionLabel={
+                    task === "chat"
                       ? "Unset (first enabled model)"
-                      : "Unset (use Chat default)"}
-                  </option>
-                  {providers
-                    .filter((p) => p.models.length > 0)
-                    .map((p) => (
-                      <optgroup key={p.id} label={p.name}>
-                        {p.models.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.displayName || m.modelId}
-                          </option>
-                        ))}
-                      </optgroup>
-                    ))}
-                </Select>
+                      : "Unset (use Chat default)"
+                  }
+                  onValueChange={(value) => {
+                    updateTask(task, { modelId: value || null, effort: null });
+                  }}
+                  className="min-w-0 sm:flex-1"
+                />
 
                 {efforts.length > 0 && (
                   <Select
                     aria-label={`${label} reasoning effort`}
+                    options={[
+                      { value: "", label: "Model default" },
+                      ...efforts.map((eff) => ({
+                        value: eff,
+                        label: effortLabel(eff, effectiveModel?.reasoningStyle ?? null),
+                      })),
+                    ]}
                     value={row.effort ?? ""}
-                    onChange={(e) =>
+                    onValueChange={(value) =>
                       updateTask(task, {
-                        effort: (e.target.value || null) as EffortLevel | null,
+                        effort: (value || null) as EffortLevel | null,
                       })
                     }
                     className="sm:w-44"
-                  >
-                    <option value="">Model default</option>
-                    {efforts.map((eff) => (
-                      <option key={eff} value={eff}>
-                        {effortLabel(eff, effectiveModel?.reasoningStyle ?? null)}
-                      </option>
-                    ))}
-                  </Select>
+                  />
                 )}
               </div>
             </SettingRow>

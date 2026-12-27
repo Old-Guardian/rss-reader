@@ -106,17 +106,12 @@ function RefreshCard({ isAdmin }: { isAdmin: boolean }) {
       <SettingRow label="Check for new articles" description="How often every feed is fetched." htmlFor="feed-interval">
         <Select
           id="feed-interval"
+          options={intervalOptions}
           value={draft.intervalMinutes}
           disabled={!isAdmin}
-          onChange={(e) => setDraft({ ...draft, intervalMinutes: Number(e.target.value) })}
+          onValueChange={(value) => setDraft({ ...draft, intervalMinutes: value })}
           className="max-w-sm"
-        >
-          {intervalOptions.map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </Select>
+        />
       </SettingRow>
       <SettingRow
         label="Keep articles for"
@@ -125,17 +120,12 @@ function RefreshCard({ isAdmin }: { isAdmin: boolean }) {
       >
         <Select
           id="feed-retention"
+          options={RETENTION_OPTIONS}
           value={draft.retentionDays}
           disabled={!isAdmin}
-          onChange={(e) => setDraft({ ...draft, retentionDays: Number(e.target.value) })}
+          onValueChange={(value) => setDraft({ ...draft, retentionDays: value })}
           className="max-w-sm"
-        >
-          {RETENTION_OPTIONS.map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </Select>
+        />
       </SettingRow>
       <SettingRow
         label="Feeds fetched at once"

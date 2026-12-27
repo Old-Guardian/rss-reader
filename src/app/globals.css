@@ -175,18 +175,6 @@
   }
 }
 
-select,
-select option,
-select optgroup {
-  background-color: var(--background);
-  color: var(--foreground);
-}
-.dark select,
-.dark select option,
-.dark select optgroup {
-  color-scheme: dark;
-}
-
 /* ── AI surfaces: gradient hairline (brand → signal) around a card fill ── */
 @utility ai-surface {
   border: 1px solid transparent;

@@ -117,6 +117,10 @@ function ScheduleCard({ active }: { active: boolean }) {
   }, [active]);
 
   const zones = useMemo(() => timeZones(draft?.briefingTimezone), [draft?.briefingTimezone]);
+  const zoneOptions = useMemo(
+    () => zones.map((z) => ({ value: z, label: z.replace(/_/g, " ") })),
+    [zones]
+  );
 
   if (!saved || !draft) return <CardSkeleton rows={4} />;
 
@@ -195,30 +199,20 @@ function ScheduleCard({ active }: { active: boolean }) {
           <SettingRow label="Time zone" htmlFor={`${uid}-tz`}>
             <Select
               id={`${uid}-tz`}
+              options={zoneOptions}
               value={draft.briefingTimezone}
-              onChange={(e) => setDraft({ ...draft, briefingTimezone: e.target.value })}
+              onValueChange={(value) => setDraft({ ...draft, briefingTimezone: value })}
               className="max-w-sm"
-            >
-              {zones.map((z) => (
-                <option key={z} value={z}>
-                  {z.replace(/_/g, " ")}
-                </option>
-              ))}
-            </Select>
+            />
           </SettingRow>
           <SettingRow label="Cover" description="Which articles each briefing reads." htmlFor={`${uid}-range`}>
             <Select
               id={`${uid}-range`}
+              options={RANGE_OPTIONS}
               value={draft.briefingHours}
-              onChange={(e) => setDraft({ ...draft, briefingHours: Number(e.target.value) })}
+              onValueChange={(value) => setDraft({ ...draft, briefingHours: value })}
               className="max-w-sm"
-            >
-              {RANGE_OPTIONS.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </Select>
+            />
           </SettingRow>
           {categories.length > 0 && (
             <SettingRow label="Categories" description="Pick some to focus the briefing, or keep all." stacked>
@@ -290,6 +284,10 @@ function TelegramDeliveryCard({ active, onNavigate }: { active: boolean; onNavig
   }, [active, load]);
 
   const zones = useMemo(() => timeZones(draft?.timezone), [draft?.timezone]);
+  const zoneOptions = useMemo(
+    () => zones.map((z) => ({ value: z, label: z.replace(/_/g, " ") })),
+    [zones]
+  );
 
   if (!saved || !draft) return <CardSkeleton rows={2} />;
 
@@ -369,16 +367,11 @@ function TelegramDeliveryCard({ active, onNavigate }: { active: boolean; onNavig
       <SettingRow label="Time zone" htmlFor={`${uid}-tgtz`}>
         <Select
           id={`${uid}-tgtz`}
+          options={zoneOptions}
           value={draft.timezone}
-          onChange={(e) => setDraft({ ...draft, timezone: e.target.value })}
+          onValueChange={(value) => setDraft({ ...draft, timezone: value })}
           className="max-w-sm"
-        >
-          {zones.map((z) => (
-            <option key={z} value={z}>
-              {z.replace(/_/g, " ")}
-            </option>
-          ))}
-        </Select>
+        />
       </SettingRow>
       {draft.times.length > 0 && (
         <div className="py-4">
