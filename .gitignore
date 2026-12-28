@@ -39,8 +39,9 @@ yarn-error.log*
 # keep the example
 !.env.example
 
-# claude
+# agents
 .claude/
+AGENTS.md
 
 # vercel
 .vercel
