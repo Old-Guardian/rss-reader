@@ -23,7 +23,16 @@
 
 `rss-reader` 基于 [Feed2040](https://github.com/0xhav0c/Feed2040) 二次开发，可定时抓取订阅源，接入 OpenAI、Anthropic 或任意 OpenAI 兼容模型生成摘要与每日简报，内置支持工具调用的多轮阅读助手，并将提醒和简报推送到 Telegram 或浏览器——全部运行在你自己的服务器上。
 
-> 详细文档（配置与使用、安装部署、系统架构）：[Wiki](https://github.com/Old-Guardian/rss-reader/wiki)
+> 详细文档（配置与使用、安装部署、系统架构、更新路线图）：[Wiki](https://github.com/Old-Guardian/rss-reader/wiki)
+
+## 核心优势
+
+在众多自托管 AI RSS 阅读器中，`rss-reader` 聚焦于 **“深度 AI Agent 工作流 + 主动触达 + 知识沉淀 + 多用户隔离”**：
+
+- **工程化内置阅读助手与安全审批门禁** — 不只是简单的问答框：支持多轮流式对话（关闭标签页后仍在后台续生成）、自定义 Agent（独立提示词、默认模型、推理强度、工具白名单、起始提示）、`/` 预设命令、`@` 文章快照与上下文压缩；库内写操作须经服务端预览审批卡片确认，默认 fail-closed 且不提供删除工具。
+- **精细化多模型治理与 ChatGPT 订阅直连** — 支持 OpenAI、Anthropic、任意 OpenAI 兼容接口（Ollama、OpenRouter、LiteLLM 等）以及单用户实例下的 **ChatGPT 订阅套餐**（OAuth 直连，带定时简报授权与用量限额降级）；可按聊天、摘要、翻译、简报、建议五个任务分别指定模型、推理强度与附加指令，并自动同步 `models.dev` 元数据。
+- **“主动推送 + 批注沉淀 + 原生同步”完整闭环** — Telegram 机器人采用 Long Polling（无需公网域名或反向代理），配合多时段时区感知每日简报、保存搜索提醒与浏览器 Web Push，把重要信息主动送到手边；阅读时可高亮批注并导出为适配 Obsidian 的 Markdown；内置 **Fever API 服务端**，无缝同步至 Reeder、Fluent Reader 等原生客户端。
+- **真正的多用户隔离与 MIT 协议** — 从底层数据模型起即按用户完全隔离订阅源、阅读状态、高亮标签、AI 密钥、自定义 Agent 与 Telegram 机器人，适合个人或小团队共用实例；采用宽松的 **MIT License** 开源，便于自托管与二次开发。
 
 ## 功能特性
 
@@ -110,6 +119,7 @@ docker compose up -d
 - [配置与使用](https://github.com/Old-Guardian/rss-reader/wiki/%E9%85%8D%E7%BD%AE%E4%B8%8E%E4%BD%BF%E7%94%A8) — AI 提供商、Telegram 机器人、Fever API、快捷键
 - [安装部署](https://github.com/Old-Guardian/rss-reader/wiki/%E5%AE%89%E8%A3%85%E9%83%A8%E7%BD%B2) — 环境变量、Docker 部署、本地开发、重置密码与故障排查
 - [系统架构](https://github.com/Old-Guardian/rss-reader/wiki/%E7%B3%BB%E7%BB%9F%E6%9E%B6%E6%9E%84) — 架构概览、技术栈、目录结构与数据模型
+- [更新路线图](https://github.com/Old-Guardian/rss-reader/wiki/%E6%9B%B4%E6%96%B0%E8%B7%AF%E7%BA%BF%E5%9B%BE) — 近期、中期与远期迭代规划
 
 ## 更新升级
 

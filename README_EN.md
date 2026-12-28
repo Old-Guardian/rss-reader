@@ -23,7 +23,16 @@
 
 Built on [Feed2040](https://github.com/0xhav0c/Feed2040), `rss-reader` collects your feeds, summarizes and ranks articles with OpenAI, Anthropic, or any OpenAI-compatible model, writes daily briefings, includes a tool-using multi-turn reading assistant, and sends alerts and briefings to Telegram or your browser — all on your own server.
 
-> Detailed documentation (configuration & usage, installation & deployment, system architecture): [Wiki](https://github.com/Old-Guardian/rss-reader/wiki/Home-EN)
+> Detailed documentation (configuration & usage, installation & deployment, system architecture, roadmap): [Wiki](https://github.com/Old-Guardian/rss-reader/wiki/Home-EN)
+
+## Why rss-reader?
+
+Among self-hosted AI RSS readers, `rss-reader` focuses on a **deep AI agent workflow, proactive delivery, knowledge capture, and true multi-user isolation**:
+
+- **Production-grade reading assistant with fail-closed approvals** — goes far beyond a basic chat box: multi-turn streaming conversations that keep generating after you close the tab, custom agents (per-agent prompt, model, reasoning effort, tool allow list, and starter prompts), `/` preset commands, `@` article snapshots, and context compaction. Every library write action requires a server-rendered approval card, fails closed by default, and deliberately omits delete tools.
+- **Fine-grained multi-model control & ChatGPT plan integration** — connect OpenAI, Anthropic, any OpenAI-compatible API (Ollama, OpenRouter, LiteLLM, etc.), or a **ChatGPT subscription** on single-user instances (direct OAuth with explicit scheduled-briefing consent and graceful usage-limit handling). Assign distinct models, reasoning effort levels, and additional instructions per task (chat, summary, translation, briefing, suggestions) with `models.dev` capability metadata autofilled.
+- **Complete loop from proactive delivery to notes & native apps** — Telegram bot connects over long polling (no public URL or reverse proxy required) alongside timezone-aware multi-slot daily briefings, saved-search alerts, and browser web push. Capture highlights and notes while reading and export them as Obsidian-friendly Markdown, or sync to Reeder, Fluent Reader, and other native apps via the built-in **Fever API server**.
+- **Built-in multi-user isolation & MIT license** — feeds, read state, tags, highlights, AI credentials, custom agents, and Telegram bots are isolated per user from the schema up, making it suitable for individuals, families, or small teams. Licensed under the permissive **MIT License** for frictionless self-hosting and customization.
 
 ## Features
 
@@ -110,6 +119,7 @@ Environment variables, AI providers (including Ollama), Telegram integration, Fe
 - [Configuration & Usage](https://github.com/Old-Guardian/rss-reader/wiki/Configuration-and-Usage) — AI providers, Telegram bot, Fever API, and keyboard shortcuts
 - [Installation & Deployment](https://github.com/Old-Guardian/rss-reader/wiki/Installation-and-Deployment) — environment variables, Docker deployment, local development, password resets, and troubleshooting
 - [System Architecture](https://github.com/Old-Guardian/rss-reader/wiki/System-Architecture) — architecture overview, tech stack, project structure, and data model
+- [Roadmap](https://github.com/Old-Guardian/rss-reader/wiki/Roadmap) — near-term, mid-term, and long-term iteration plans
 
 ## Updating
 
